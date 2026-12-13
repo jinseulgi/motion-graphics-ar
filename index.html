@@ -381,6 +381,10 @@
           .replace("#include <normal_fragment_maps>", "#include <normal_fragment_maps>\n" + GLSL_BUMP)
           .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vec3(wEmit);")
           .replace("#include <opaque_fragment>", `
+            #ifdef FLOOR_WATER
+              vec3 glint = reflectedLight.directSpecular + reflectedLight.indirectSpecular;
+              outgoingLight = min(glint*.18,vec3(.035));
+            #endif
             if(uCover.x > 0.){
               vec2 screen = gl_FragCoord.xy/uScreen-.5;
               vec2 mirrored = .5 + (screen*vec2(.84,-.76)+normal.xy*.12)*uCover;
@@ -390,7 +394,8 @@
               outgoingLight = mix(outgoingLight,room,.045+.31*grazing);
               #ifdef FLOOR_WATER
                 vec3 under = sRGBTransferEOTF(texture2D(uLive,.5+(screen+(normal.xy-baseN.xy)*.022)*uCover)).rgb;
-                outgoingLight = mix(outgoingLight,under*.83,.48);
+                outgoingLight = under*.32 + min(room,under+.025)*(.035+.09*grazing)
+                  + min(glint*.18,vec3(.008)+under*.36);
               #endif
             }
             // 얇은 물: 반사가 강한 곳은 덜 투명하게 (하늘빛 반사가 살아 있도록)
@@ -619,9 +624,9 @@
           wH+=hit.w*sin(d*246.)*(1.-smoothstep(.0,.035,abs(d)))*(1.-age/.62);
         }
       }
-      diffuseColor.rgb=uTint*(.52+.19*vnoise(p*11.));
-      diffuseColor.a=fill*uPAmt*(.49-.18*lip);
-      wSpecA=fill*uPAmt*.86;
+      diffuseColor.rgb=vec3(0.);
+      diffuseColor.a=fill*uPAmt*(.29-.16*lip);
+      wSpecA=fill*uPAmt*.14;
     `);
     puddleMat.defines.FLOOR_WATER=1;
     const poolGeo=new THREE.PlaneGeometry(1.36,1.16);
