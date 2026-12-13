@@ -312,32 +312,13 @@
     sun.target.position.set(0, 0.2, 0.3);
     stage.add(sun.target);
 
-    // 물 색: 맑고 투명한 물에 연한 녹갈색이 은은하게 (참고 #A5AD91)
-    const WATER_TINT = new THREE.Color("#A5AD91");
-
-    // 물에만 쓰는 바깥 하늘 반사 (변기 도기 재질은 기존 환경광 그대로)
-    const skyEnv = (() => {
-      const sky = new THREE.Scene();
-      sky.add(new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({
-        side: THREE.BackSide,
-        depthWrite: false,
-        vertexShader: `varying vec3 vDir;
-          void main(){ vDir = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
-        fragmentShader: `varying vec3 vDir;
-          void main(){
-            float y = vDir.y;
-            vec3 zenith = vec3(.40,.56,.82), horizon = vec3(.84,.87,.88), ground = vec3(.24,.26,.19);
-            vec3 c = y > 0. ? mix(horizon, zenith, pow(y, .6)) : mix(horizon*.75, ground, pow(-y, .45));
-            vec3 sunDir = normalize(vec3(.35, .75, .55));
-            float sd = max(dot(vDir, sunDir), 0.);
-            c += vec3(7., 6.6, 6.)*pow(sd, 900.) + vec3(.35, .33, .3)*pow(sd, 10.);
-            gl_FragColor = vec4(c, 1.);
-          }`
-      })));
-      return pmrem.fromScene(sky, 0).texture;
-    })();
-
+    const WATER_TINT = new THREE.Color("#999581");
+    const liveWater = new THREE.VideoTexture(video);
+    liveWater.colorSpace = THREE.SRGBColorSpace;
+    const waterEnv = scene.environment;
     const U = {
+      uLive: { value: null }, uCover: { value: new THREE.Vector2() },
+      uScreen: { value: new THREE.Vector2() },
       uTime: { value: 0 },
       uAgit: { value: 0 },
       uBubble: { value: 0 },
@@ -349,7 +330,7 @@
       uPR: { value: 0 },
       uPAmt: { value: 0 },
       uInflow: { value: 0 },
-      uRip: { value: Array.from({ length: 16 }, () => new THREE.Vector4(0, 0, -99, 0)) }
+      uRip: { value: Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, -99, 0)) }
     };
 
     const GLSL_NOISE = `
@@ -361,7 +342,7 @@
     `;
     // 높이값 wH 로 표면 법선을 흔들어 잔물결을 만듦 (반사·굴절이 함께 일렁임)
     const GLSL_BUMP = `
-      { vec3 sp=-vViewPosition; vec3 sx=dFdx(sp), sy=dFdy(sp);
+      vec3 baseN=normal; { vec3 sp=-vViewPosition; vec3 sx=dFdx(sp), sy=dFdy(sp);
         vec3 R1=cross(sy,normal), R2=cross(normal,sx); float det=dot(sx,R1);
         vec3 grad=sign(det)*(dFdx(wH)*R1+dFdy(wH)*R2);
         normal=normalize(abs(det)*normal-grad); }
@@ -370,7 +351,7 @@
     let waterMatCount = 0;
     function waterMaterial(Cls, opts, fragColor) {
       const mat = new Cls(Object.assign({
-        color: 0xffffff, roughness: 0.04, metalness: 0.0, envMap: skyEnv, envMapIntensity: 1.0
+        color: 0xffffff, roughness: 0.04, metalness: 0.0, envMap: waterEnv, envMapIntensity: 1.0
       }, opts));
       const key = "water" + (waterMatCount++);
       mat.customProgramCacheKey = () => key;   // 물 재질마다 셰이더를 따로 쓰게 함
@@ -383,7 +364,9 @@
           .replace("void main() {", `
             uniform float uTime, uAgit, uBubble, uFront, uThr, uSkinAmt, uFlowV, uPR, uPAmt, uInflow;
             uniform vec3 uTint;
-            uniform vec4 uRip[16];
+            uniform sampler2D uLive;
+            uniform vec2 uScreen, uCover;
+            uniform vec4 uRip[8];
             varying vec3 vLocal;
             varying float vExt;
             ${GLSL_NOISE}
@@ -394,6 +377,18 @@
           .replace("#include <normal_fragment_maps>", "#include <normal_fragment_maps>\n" + GLSL_BUMP)
           .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vec3(wEmit);")
           .replace("#include <opaque_fragment>", `
+            if(uCover.x > 0.){
+              vec2 screen = gl_FragCoord.xy/uScreen-.5;
+              vec2 mirrored = .5 + (screen*vec2(.84,-.76)+normal.xy*.12)*uCover;
+              vec3 room = sRGBTransferEOTF(texture2D(uLive, mirrored)).rgb;
+              float grazing = pow(1.-clamp(dot(normal,normalize(vViewPosition)),0.,1.),5.);
+              outgoingLight *= .83+.32*dot(room,vec3(.3,.59,.11));
+              outgoingLight = mix(outgoingLight,room,.045+.31*grazing);
+              #ifdef FLOOR_WATER
+                vec3 under = sRGBTransferEOTF(texture2D(uLive,.5+(screen+(normal.xy-baseN.xy)*.022)*uCover)).rgb;
+                outgoingLight = mix(outgoingLight,under*.83,.48);
+              #endif
+            }
             // 얇은 물: 반사가 강한 곳은 덜 투명하게 (하늘빛 반사가 살아 있도록)
             diffuseColor.a = clamp(diffuseColor.a + wSpecA * dot(reflectedLight.directSpecular + reflectedLight.indirectSpecular, vec3(.3,.59,.11)), 0., 1.);
             #include <opaque_fragment>`);
@@ -403,7 +398,7 @@
 
 
     // ① 변기 안 물 (수위·잔물결·미세 기포)
-    const NR = 16;
+    const NR = 24;
     const RING_F = [];
     for (let i = 0; i < NR; i++) RING_F.push(Math.pow((i + 1) / NR, 1.25));
     const bowlGeo = new THREE.BufferGeometry();
@@ -430,100 +425,178 @@
     }
     // 투과·굴절 재질: 물 너머로 변기 안쪽 도기가 비쳐 보임
     const bowlMat = waterMaterial(THREE.MeshPhysicalMaterial, {
-      roughness: 0.03, transmission: 0.95, thickness: 0.035, ior: 1.333, envMapIntensity: 1.4,
-      attenuationColor: WATER_TINT, attenuationDistance: 0.14, specularIntensity: 1.0
+      roughness: .095, transmission: .84, thickness: .109, ior: 1.333,
+      attenuationColor: WATER_TINT, attenuationDistance: .105
     }, `
-      vec2 bp = vLocal.xz;
-      // 미세한 기포: 아주 작은 방울이 드문드문 생겼다 사라짐
-      float bub = 0.0;
-      for (int k = 0; k < 2; k++) {
-        float sc = k == 0 ? 170. : 310.;
-        vec2 g = bp*sc + float(k)*17.3; vec2 id = floor(g), f = fract(g);
-        vec2 c = .3 + .4*hash22(id);
-        float h = hash12(id+3.1);
-        float life = fract(uTime*(.35 + h*.6) + h*7.3);
-        float on = step(h, uBubble*(k==0 ? .35 : .6));
-        float r = .2*sqrt(life)*on + .001;
-        float d = length(f-c);
-        bub = max(bub, on * smoothstep(r, r*.6, d) * smoothstep(r*.2, r*.75, d));
-      }
-      // 투과광에 곱해지므로 연하게 (깊이에 따른 색은 attenuation 이 담당)
-      float edge = smoothstep(.93, 1., vExt);           // 도기 벽에 닿는 물 가장자리(메니스커스)
-      diffuseColor.rgb = mix(vec3(1.), uTint, .4) * (1. - .12*edge);
-      wEmit = bub*.2 + edge*.025;
-      // 작고 잔잔한 물결 두 겹
-      wH = (fbm(bp*38. + vec2(uTime*.5, uTime*.38)) - .5)*(.0003 + uAgit*.09)
-         + (fbm(bp*95. - vec2(uTime*.7, -uTime*.5)) - .5)*.0001
-         + edge*.0006;
+      vec2 p=vLocal.xz;
+      float depth=(1.-smoothstep(.44,1.12,vExt))*(.65+.35*smoothstep(.2,.38,vLocal.y));
+      diffuseColor.rgb=mix(vec3(.92,.91,.86),uTint, .40+.59*depth);
+      float edge=smoothstep(.92,1.,vExt);
+      diffuseColor.rgb*=1.-.19*edge;
+      wH=.00057*edge + (.00025+uAgit*.23)*(
+        sin(dot(p,vec2(131.,-76.))+uTime*7.)*.46+
+        sin(dot(p,vec2(57.,181.))-uTime*9.)*.31+
+        vnoise(p*66.+vec2(uTime,-uTime*.6)));
+      // 각 셀의 기포가 부풀고 터지면서 짧은 동심파를 남김
+      vec2 cells=p*22.;
+      vec2 seed=hash22(floor(cells));
+      float age=fract(uTime*(.77+seed.x)+seed.y);
+      vec2 q=fract(cells)-.5-(seed-.5)*.43;
+      float d=length(q);
+      float activeB=step(hash12(floor(cells)+floor(uTime*(.77+seed.x)+seed.y)),uBubble*1.65)*(1.-edge);
+      float radius=(.043+.065*seed.y)*smoothstep(.03,.58,age);
+      float cap=activeB*(1.-smoothstep(.62,.68,age))*(1.-smoothstep(radius,radius+.028,d));
+      wH+=cap*.0013 + activeB*.00039*smoothstep(.6,.69,age)*(1.-age)*3.*
+           sin(66.*d-36.*age)*(1.-smoothstep(.03,.115,abs(d-(age-.61)*.74)));
+      wEmit=cap*(.06+1.25*(1.-smoothstep(.01,.057,length(q-vec2(-.032,.03)))));
     `);
+    bowlMat.onBeforeCompile = ((compile) => shader => {
+      compile(shader);
+      shader.fragmentShader=shader.fragmentShader.replace('#include <transmission_fragment>',
+        THREE.ShaderChunk.transmission_fragment.replace('material.thickness = thickness;', 'material.thickness = thickness * (.13 + depth);'));
+    })(bowlMat.onBeforeCompile);
     const bowlWater = new THREE.Mesh(bowlGeo, bowlMat);
     bowlWater.frustumCulled = false;
     toiletGroup.add(bowlWater);
 
 
-    // ② 넘친 물이 변기 외벽을 타고 흘러내리는 얇은 물막 (모델 표면을 그대로 따라감)
-    const skinMat = waterMaterial(THREE.MeshPhysicalMaterial, {
-      roughness: 0.04, transmission: 0.9, thickness: 0.003, ior: 1.333, envMapIntensity: 1.5,
-      attenuationColor: WATER_TINT, attenuationDistance: 0.14, transparent: true, depthWrite: false
+    // 외벽을 따라가는 물막과 자유 낙하 구간을 한 메시로 연결
+    const flowMat = waterMaterial(THREE.MeshPhysicalMaterial, {
+      roughness:.085, ior:1.333, transparent:true, depthWrite:false, side:THREE.DoubleSide
     }, `
-      vec3 p = vLocal;
-      vec2 q = p.xz - vec2(0., .405);
-      float th = atan(q.x, q.y);
-      vec2 sp = vec2(th*.16, p.y);                       // 둘레 길이(m)·높이(m) 좌표
-      vec2 warp = vec2(fbm(sp*vec2(9., 5.)+3.), fbm(sp*vec2(9., 5.)+8.)) - .5;
-      float n1 = fbm(vec2(th*2.2, 2.7));
-      float front = .384 - uFront*(.65 + .7*n1);         // 흘러내리는 앞머리 (위치마다 속도가 다름)
-      float wetTop = smoothstep(front-.003, front+.002, p.y);
-      float riv = fbm(sp*vec2(14., 2.) + warp*vec2(1.4, .3));
-      float cover = smoothstep(uThr-.08, uThr+.08, riv + .25*smoothstep(.30, .37, p.y));
-      float flow = fbm(sp*vec2(60., 14.) + vec2(warp.x*2., uTime*uFlowV*14.));
-      float bead = exp(-max(p.y-front, 0.)/.01) * wetTop;
-      float T = cover*wetTop*(.7 + .3*flow) + bead*cover*.35;
-      T *= vExt * uSkinAmt * (1. - smoothstep(.372, .380, p.y));
-      if (T < .04) discard;
-      diffuseColor.rgb = mix(vec3(1.), uTint, .35);
-      diffuseColor.a = clamp(T*1.2, 0., .9);
-      wH = (flow*.0009 + bead*.0014)*T;
+      float across=abs(vUv.x);
+      float phase=vUv.y*65.-uTime*10.;
+      float streak=vnoise(vec2(vUv.x*4.,phase*.44));
+      wH=.00027*streak+.00019*sin(phase+vUv.x*5.)+.00034*smoothstep(.74,1.,across);
+      diffuseColor.rgb=mix(uTint*.64,vec3(.59,.57,.53),streak*.46);
+      diffuseColor.a=vExt*(.33+.21*streak+.23*across)*(1.-smoothstep(.84,1.,across));
+      wSpecA=vExt*.67;
     `);
+    flowMat.defines.USE_UV='';
+    flowMat.forceSinglePass=true;
+    const runs = [[-1.52,.013,.34],[-1.04,.032,.08],[-.69,.009,.48],[-.27,.043,0],
+                  [.04,.012,.23],[.55,.023,.16],[1.12,.037,.03],[1.45,.009,.39]];
+    const tracks=[], cols=9, rows=37;
+    const film=new THREE.BufferGeometry(), count=runs.length*rows*cols;
+    const xyz=new Float32Array(count*3), wet=new Float32Array(count), uv=new Float32Array(count*2);
+    film.setAttribute('position',new THREE.BufferAttribute(xyz,3).setUsage(THREE.DynamicDrawUsage));
+    film.setAttribute('aExt',new THREE.BufferAttribute(wet,1).setUsage(THREE.DynamicDrawUsage));
+    film.setAttribute('uv',new THREE.BufferAttribute(uv,2));
+    const sheet=new THREE.Mesh(film,flowMat);
+    sheet.renderOrder=5; sheet.frustumCulled=false; sheet.visible=false;
+    toiletGroup.add(sheet);
 
+    function measureWall(body){
+      const ray=new THREE.Raycaster(), indices=[];
+      body.updateWorldMatrix(true,false);
+      runs.forEach(([a,width,delay],i)=>{
+        const x=Math.sin(a), z=Math.cos(a), path=[];
+        ray.ray.direction.set(-x,0,-z);
+        function wall(y){
+          ray.ray.origin.set(.32*x,y,BOWL_CZ+.32*z);
+          const hit=ray.intersectObject(body,false)[0];
+          return hit ? .32-hit.distance : 0;
+        }
+        const sector=(a*NA/(2*Math.PI)+NA)%NA;
+        const rim=lerp(SEAT_OUT_R[Math.floor(sector)],SEAT_OUT_R[(Math.floor(sector)+1)%NA],sector%1);
+        path.push([.3818,rim-.025,0],[.3816,rim-.006,.035],[.379,rim+.001,.06],[.372,rim+.002,.09]);
+        let r=rim, y=.372, time=.09;
+        for(let j=0;j<20;j++){
+          const h=.354-j*.012, next=wall(h);
+          if((j>0 && next<r-.007) || next<.13) break;
+          r=next; y=h; time+=.024;
+          path.push([y,r+.0018,time]);
+        }
+        const fall=(Math.sqrt(.25+19.6*(y-.003))-.5)/9.8;
+        const start=path.length;
+        for(let j=start;j<rows;j++){
+          const f=(j-start+1)/(rows-start);
+          const sec=fall*f;
+          path.push([y-.5*sec-4.9*sec*sec,r+.002+.064*sec,time+sec]);
+        }
+        tracks.push({x,z,width,delay,path,detach:time});
+        for(let j=0;j<rows;j++)for(let c=0;c<cols;c++){
+          const k=(i*rows+j)*cols+c;
+          uv[k*2]=2*c/(cols-1)-1; uv[k*2+1]=path[j][2];
+          if(j&&c)indices.push(k-cols-1,k-cols,k,k-cols-1,k,k-1);
+        }
+      });
+      film.setIndex(indices);
+    }
+    function updateFilm(s,t){
+      sheet.visible=t>6.55&&t<10.95;
+      if(!sheet.visible)return;
+      tracks.forEach(({x,z,width,delay,path,detach},i)=>{
+        path.forEach(([h,r,travel],j)=>{
+          const local=t-travel, phase=local*(4+i*.27)+i*3;
+          const flow=env(local,6.55+delay,6.77+delay,8.45+delay,9.73+delay);
+          const drop=Math.max(0,travel-detach);
+          const pulse=Math.sin(phase*2.7+i)+.49*Math.sin(phase*4.9);
+          const strand=1-sstep(.006,.095,drop)*sstep(.27,1.15,pulse)*(.98-sstep(.013,.04,width)*.52);
+          const w=width*flow*strand*(1+.29*Math.sin(phase)+.19*Math.sin(phase*2.31))/
+            Math.sqrt(1+travel*2+drop*24);
+          const drift=.003*Math.sin(i+travel*11)+.0016*Math.sin(phase)
+            +drop*.026*Math.sin(i*2+local*3.5);
+          for(let c=0;c<cols;c++){
+            const k=(i*rows+j)*cols+c, u=uv[k*2], side=drift+w*.5*u;
+            const radius=r-side*side/(2*r)+flow*(1-u*u)*(.0017+.0006*Math.sin(phase+u*4));
+            xyz[k*3]=x*radius+z*side;
+            xyz[k*3+1]=h+(j<2?(s.level-.382)*flow*(2-j)*.38:0);
+            xyz[k*3+2]=BOWL_CZ+z*radius-x*side;
+            wet[k]=flow*strand*(.84+.16*Math.cos(u*6+phase));
+          }
+        });
+      });
+      film.attributes.position.needsUpdate=film.attributes.aExt.needsUpdate=true;
+      film.computeVertexNormals();
+    }
 
-    // ③ 바닥에 얇고 잔잔하게 퍼지는 물 (거의 투명, 하늘빛 반사와 젖은 바닥만 보임)
-    const puddleMat = waterMaterial(THREE.MeshStandardMaterial, { roughness: 0.03, transparent: true, depthWrite: false, envMapIntensity: 1.0 }, `
-      vec2 pp = vLocal.xz - vec2(0., .40);
-      vec2 w = pp*3.2 + vec2(fbm(pp*3.1+7.), fbm(pp*3.1+3.))*.9;
-      float edgeN = fbm(w*1.4) - .5;
-      float d = length(pp*vec2(1., .9));
-      float sdf = uPR*(1. + edgeN*.45) - d;
-      float inside = smoothstep(0., .008, sdf);
-      float halo = smoothstep(-.025, 0., sdf)*(1. - inside)*step(.001, uPR);
-      float H = 0.;
-      for (int i = 0; i < 16; i++) {
-        vec4 r = uRip[i];
-        float age = uTime - r.z;
-        if (age > 0. && age < 1.6) {
-          float dd = length(vLocal.xz - r.xy);
-          float ph = dd - age*.22;
-          H += r.w*sin(ph*150.)*exp(-ph*ph*2200.)*exp(-age*2.6);
+    // 바닥 물막의 두께와 충돌파
+    const puddleMat=waterMaterial(THREE.MeshPhysicalMaterial,{
+      transparent:true,depthWrite:false,roughness:.10,ior:1.333
+    },`
+      vec2 p=vLocal.xz;
+      float border=vExt+.039*(vnoise(p*24.)-.5)+.012*(vnoise(p*61.)-.5);
+      float fill=1.-smoothstep(.93,1.,border);
+      float lip=smoothstep(.84,.98,border);
+      wH=.00074*lip+.00015*vnoise(p*43.+uTime*.28);
+      for(int i=0;i<8;i++){
+        vec4 hit=uRip[i];
+        float age=uTime-hit.z;
+        if(age>=0.&&age<.62){
+          float d=distance(p,hit.xy)-age*.255;
+          wH+=hit.w*sin(d*246.)*(1.-smoothstep(.0,.035,abs(d)))*(1.-age/.62);
         }
       }
-      H += uInflow*.00012*sin(d*120. - uTime*4.)*exp(-max(d-.18, 0.)*7.);
-      H += .00006*(fbm(vLocal.xz*30. + uTime*.15) - .5);
-      wH = H*inside;
-      diffuseColor.rgb = mix(vec3(.03,.035,.025), uTint*.5, .3);   // 젖어서 살짝 어두워진 바닥 + 연한 녹갈색
-      diffuseColor.a = (inside*(.4 + .08*smoothstep(0., .1, sdf)) + halo*.15) * uPAmt;
-      wSpecA = inside * uPAmt * .6;
-      if (diffuseColor.a < .004) discard;
-      wRough = mix(.5, .03, inside);
+      diffuseColor.rgb=uTint*(.52+.19*vnoise(p*11.));
+      diffuseColor.a=fill*uPAmt*(.49-.18*lip);
+      wSpecA=fill*uPAmt*.86;
     `);
-    const puddle = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.4), puddleMat);
-    puddle.geometry.setAttribute("aExt", new THREE.BufferAttribute(new Float32Array(4).fill(1), 1));
-    // 셰이더에서 정점 좌표(vLocal.xz)를 바닥 좌표로 쓰려고 정점 자체를 눕혀 둠
-    puddle.geometry.rotateX(-Math.PI / 2);
-    puddle.geometry.translate(0, 0, 0.35);
-    puddle.position.y = 0.003;
-    puddle.renderOrder = 3;
-    toiletGroup.add(puddle);
-
+    puddleMat.defines.FLOOR_WATER=1;
+    const poolGeo=new THREE.RingGeometry(.001,1,112,12);
+    poolGeo.rotateX(-Math.PI/2);
+    const poolPos=poolGeo.attributes.position, poolBase=poolPos.array.slice();
+    const fractions=new Float32Array(poolPos.count);
+    for(let i=0;i<fractions.length;i++) fractions[i]=Math.hypot(poolPos.getX(i),poolPos.getZ(i))*1.05;
+    poolGeo.setAttribute('aExt',new THREE.BufferAttribute(fractions,1));
+    const puddle=new THREE.Mesh(poolGeo,puddleMat);
+    puddle.frustumCulled=false; puddle.renderOrder=3; toiletGroup.add(puddle);
+    function updatePool(s,t){
+      puddle.visible=t>7.16&&s.puddleAmt>0;
+      if(!puddle.visible)return;
+      const growth=sstep(7.16,7.64,t);
+      for(let j=0;j<=112;j++){
+        const a=j*Math.PI/56;
+        const edge=.105*Math.sin(3*a+.3)+.069*Math.cos(7*a)+.032*Math.sin(13*a+t*.41)+.021*Math.sin(23*a);
+        const radius=(.142+.107*growth+Math.max(0,s.puddleR-.18))*(1+edge*growth);
+        for(let i=j;i<fractions.length;i+=113){
+          const f=fractions[i];
+          poolPos.setXYZ(i,poolBase[3*i]*radius,.001+.0022*growth*(1-sstep(.85,1.04,f)),
+            BOWL_CZ+.029+poolBase[3*i+2]*radius);
+        }
+      }
+      poolPos.needsUpdate=true;
+    }
 
     // ④ 접지 그림자 (햇빛 그림자 + 바닥 닿는 곳 어둡게)
     const shadowPlane = new THREE.Mesh(
@@ -557,7 +630,7 @@
 
 
     // ⑤ 넘친 물이 시트 가장자리에서 바닥으로 똑똑 떨어지는 물방울 — 빠를수록 길게 늘어짐
-    const PMAX = 200;
+    const PMAX = 36;
     const pPos = new Float32Array(PMAX * 3);
     const pSize = new Float32Array(PMAX);
     const pLife = new Float32Array(PMAX);
@@ -631,7 +704,7 @@
     let ripCursor = 0;
     function addRipple(x, z, strength, t) {
       U.uRip.value[ripCursor].set(x, z, t, strength);
-      ripCursor = (ripCursor + 1) % 16;
+      ripCursor = (ripCursor + 1) % 8;
     }
     function clearRipples() { U.uRip.value.forEach((r) => r.set(0, 0, -99, 0)); }
 
@@ -660,30 +733,7 @@
         lid = model.getObjectByName("ToiletSeatCover");
         if (lid) LID_OPEN = 2 * Math.atan2(lid.quaternion.x, lid.quaternion.w);  // 원본 = 열린 상태
 
-        // 외벽 물막: 변기 본체 표면을 2mm 바깥으로 띄운 복사본
-        const body = model.getObjectByName("Toilet");
-        if (body && body.isMesh) {
-          const g = body.geometry.clone();
-          const p = g.attributes.position, n = g.attributes.normal;
-          const ext = new Float32Array(p.count);
-          for (let i = 0; i < p.count; i++) {
-            const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
-            const nx = n.getX(i), ny = n.getY(i), nz = n.getZ(i);
-            const qx = x - BOWL_CX, qz = z - BOWL_CZ, r = Math.hypot(qx, qz) + 1e-6;
-            const inward = -(nx * qx + nz * qz) / r;
-            let e = 1;
-            if (r < 0.172 && y > 0.1 && (inward > 0.15 || ny < -0.3)) e = 0;   // 변기 안쪽·테두리 밑
-            if (y > 0.372) e = 0;                                            // 물탱크 위
-            e *= sstep(0.15, 0.26, z);                                       // 물탱크 쪽 제외
-            ext[i] = e;
-            p.setXYZ(i, x + nx * 0.0022, y + ny * 0.0022, z + nz * 0.0022);
-          }
-          g.setAttribute("aExt", new THREE.BufferAttribute(ext, 1));
-          const skin = new THREE.Mesh(g, skinMat);
-          skin.renderOrder = 5;
-          skin.frustumCulled = false;
-          body.add(skin);
-        }
+        measureWall(model.getObjectByName("Toilet"));
 
         toiletGroup.add(model);
         modelState = "ready";
@@ -773,24 +823,33 @@
     function updateBowl(s, t) {
       const L = s.level;
       const toSeat = sstep(RIM_Y, RIM_Y + 0.007, L);
-      const spread = sstep(SEAT_TOP_Y - 0.003, SEAT_TOP_Y + 0.004, L);
+      const spread = sstep(SEAT_TOP_Y-.001,SEAT_TOP_Y+.002,L);
       const ag = s.agit;
-      bowlPos[0] = BOWL_CX; bowlPos[1] = L - 0.012 * s.vortex; bowlPos[2] = BOWL_CZ;
+      bowlPos[0] = BOWL_CX;
+      bowlPos[1] = L - 0.012 * s.vortex + ag * (
+        .57*Math.sin(t*3.1)+.49*Math.sin(BOWL_CZ*37-t*2.6)+
+        .32*Math.sin(-t*7.2+Math.sin(BOWL_CZ*37+t))+.25*Math.sin(BOWL_CZ*63+t*4.4)); bowlPos[2] = BOWL_CZ;
 
       for (let a = 0; a < NA; a++) {
         const sa = SIN[a], ca = COS[a];
-        let R = lerp(bowlRadius(Math.min(L, RIM_Y), a) * 0.985, SEAT_IN_R[a] * 0.99, toSeat);
-        R = lerp(R, SEAT_OUT_R[a] * 1.01, spread);
+        let R = lerp(bowlRadius(Math.min(L, RIM_Y), a) * 1.007, SEAT_IN_R[a] * 1.006, toSeat);
+        let reach=0;
+        for(const track of tracks){
+          const angle=Math.acos(clamp(sa*track.x+ca*track.z,-1,1));
+          reach=Math.max(reach,(Math.exp(-angle*angle/(.042+track.width)))*sstep(6.42+track.delay,6.58+track.delay,t));
+        }
+        R = lerp(R, SEAT_OUT_R[a]-.014*(1-reach), spread*(.91+.09*reach));
         const backMax = ca < -0.05 ? (BOWL_CZ - 0.236) / -ca : 9;   // 경첩·열린 뚜껑 쪽은 넘지 않게
         R = Math.min(R, backMax);
         const base = 1 + a * (NR + 1);
         for (let i = 0; i <= NR; i++) {
-          const rr = i < NR ? R * RING_F[i] : Math.min(R * (1 + 0.025 * spread) + 0.003 * spread, backMax);
+          const rr = i < NR ? R * RING_F[i] : Math.min(R + .0018, backMax);
           const x = BOWL_CX + sa * rr, z = BOWL_CZ + ca * rr;
           const f = i < NR ? RING_F[i] : 1;
           // 작고 잔잔한 물결
           let y = L + ag * (1 - 0.5 * f * f) * (
-            0.40 * Math.sin(x * 41 + t * 3.1) + 0.40 * Math.sin(z * 37 - t * 2.6) +
+            0.57 * Math.sin(x * 41 + t * 3.1) + 0.49 * Math.sin(z * 37 - t * 2.6) +
+            0.32 * Math.sin(rr * 104 - t * 7.2 + Math.sin(x*23+z*37+t)) +
             0.25 * Math.sin((x * 0.7 + z) * 63 + t * 4.4));
           // 물 빠질 때 잔잔한 소용돌이
           if (s.vortex > 0) {
@@ -798,29 +857,38 @@
             const r = Math.hypot(dx, dz), phi = Math.atan2(dx, dz);
             y -= s.vortex * (0.012 * Math.exp(-r * r / 0.0012) - 0.0006 * Math.sin(phi * 3 + r * 60 - t * 6));
           }
-          if (i === NR) y -= 0.008 * spread;      // 시트 가장자리에서 아래로 꺾여 넘치는 물
+          y+=.0013*sstep(.89,1,f)*(1-spread);
+          if (i === NR) y -= (.005+.0015*Math.sin(3*t+a*Math.PI/4)) * spread;      // 시트 가장자리에서 아래로 꺾여 넘치는 물
           const k = (base + i) * 3;
           bowlPos[k] = x; bowlPos[k + 1] = y; bowlPos[k + 2] = z;
         }
       }
       bowlGeo.attributes.position.needsUpdate = true;
       bowlGeo.computeVertexNormals();
-      bowlGeo.computeBoundingSphere();
+      updateFilm(s,t);
+      updatePool(s,t);
+      renderer.getDrawingBufferSize(U.uScreen.value);
+      if(video.readyState>=2 && video.videoWidth){
+        U.uLive.value=liveWater;
+        const ratio=U.uScreen.value.x/U.uScreen.value.y*video.videoHeight/video.videoWidth;
+        U.uCover.value.set(Math.min(1,ratio),Math.min(1,1/ratio));
+      }
     }
 
     let impactBudget = 0;
     function updateParticles(s, t, dt) {
-      // 생성: 넘친 물이 시트 가장자리에서 아래로 똑똑 떨어짐 (튀지 않음)
-      let n = s.drip * dt;
-      while (n > 0) {
-        if (Math.random() < n) {
-          const a = Math.floor(Math.random() * NA);
-          if (COS[a] > -0.3) {
-            const R = Math.max(SEAT_OUT_R[a] * 1.04 + 0.004, 0.205);
-            spawn(SIN[a] * R, SEAT_TOP_Y - 0.004, BOWL_CZ + COS[a] * R, 0, -0.02, 0, 0.003 + Math.random() * 0.002);
-          }
-        }
-        n -= 1;
+      if(Math.random()<s.drip*dt && tracks.length){
+        const lane=tracks[Math.floor(Math.random()*tracks.length)];
+        const [y,r]=lane.path.find(pt=>pt[2]===lane.detach);
+        const offset=lane.width*(Math.random()-.5);
+        spawn(lane.x*r+lane.z*offset,y,BOWL_CZ+lane.z*r-lane.x*offset,
+          lane.x*.065,-.5,lane.z*.065,.002+Math.random()*.0024);
+      }
+      if(t>7.35&&t<10 && Math.floor(t*11)!==Math.floor((t-dt)*11)){
+        const lane=tracks[Math.floor(t*11)%tracks.length];
+        const r=lane.path[rows-1][1];
+        if(t>6.6+lane.delay+lane.path[rows-1][2])
+          addRipple(lane.x*r,BOWL_CZ+lane.z*r,.00105,t);
       }
       // 이동 + 바닥에 닿으면 작은 파문
       impactBudget = Math.min(impactBudget + dt * 12, 4);
@@ -831,7 +899,7 @@
         const x = pPos[k] + pVel[k] * dt, y = pPos[k + 1] + pVel[k + 1] * dt, z = pPos[k + 2] + pVel[k + 2] * dt;
         if (y <= 0.004) {
           pLife[i] = 0;
-          if (s.puddleR > 0 && Math.hypot(x, z - 0.40) < s.puddleR * 1.1) addRipple(x, z, 0.0004, t);
+          if (puddle.visible) addRipple(x, z, 0.0004, t);
           if (impactBudget >= 1) { impactBudget -= 1; sfx.drip(); }
           continue;
         }
@@ -1058,7 +1126,7 @@
         U.uSkinAmt.value = s.skinAmt;
         U.uFlowV.value = s.flowV;
         U.uPR.value = s.puddleR;
-        U.uPAmt.value = s.puddleAmt;
+        U.uPAmt.value = s.puddleAmt*sstep(7.16,7.43,t);
         U.uInflow.value = s.inflow;
 
         updateParticles(s, t, dt);
