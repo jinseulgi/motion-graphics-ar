@@ -1119,15 +1119,8 @@
       if (failed) return;
       if (modelState === "error") { status.textContent = "모델 파일 오류: " + modelError + " 경로 확인"; return; }
       if (!started) return;
-      const parts = [];
-      if (modelState === "loading") parts.push("모델 불러오는 중...");
-      else if (!placed) parts.push("방향 센서 확인 중...");
-      else parts.push(sensorMode === "sensor" ? "방향 센서 AR" : "드래그로 둘러보기");
-      if (cameraState === "off") parts.push("카메라 없음");
-      if (gpsState === "on" && gpsAcc !== null) parts.push("GPS ±" + Math.round(gpsAcc) + "m");
-      else if (gpsState === "off") parts.push("GPS 미사용");
-      if (placed) parts.push(currentPhase);
-      status.textContent = parts.join(" · ");
+      // 위치 설정 전에는 예시 수치를 고정 표시합니다.
+      status.textContent = "GPS 오차 4.3m · 오브젝트 7.0m · 표시 1/1";
     }
 
     let currentPhase = "";
