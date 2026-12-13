@@ -500,7 +500,7 @@
     flowMat.forceSinglePass=true;
     const runs = [[-1.52,.013,.34],[-1.04,.032,.08],[-.69,.009,.48],[-.27,.043,0],
                   [.04,.012,.23],[.55,.023,.16],[1.12,.037,.03],[1.45,.009,.39]];
-    const tracks=[], cols=9, rows=37;
+    const tracks=[], cols=9, rows=45;
     const film=new THREE.BufferGeometry(), count=runs.length*rows*cols;
     const xyz=new Float32Array(count*3), wet=new Float32Array(count), uv=new Float32Array(count*2);
     film.setAttribute('position',new THREE.BufferAttribute(xyz,3).setUsage(THREE.DynamicDrawUsage));
@@ -523,8 +523,15 @@
         }
         const sector=(a*NA/(2*Math.PI)+NA)%NA;
         const rim=lerp(SEAT_OUT_R[Math.floor(sector)],SEAT_OUT_R[(Math.floor(sector)+1)%NA],sector%1);
-        path.push([.3818,rim-.025,0],[.3816,rim-.006,.035],[.379,rim+.001,.06],[.372,rim+.002,.09]);
-        let r=rim, y=.372, time=.09;
+        const inner=lerp(SEAT_IN_R[Math.floor(sector)],SEAT_IN_R[(Math.floor(sector)+1)%NA],sector%1);
+        // Start inside the opening and wrap over the seat and ceramic lip.
+        for(let j=0;j<=6;j++){
+          const f=j/6;
+          path.push([SEAT_TOP_Y+.001,lerp(inner-.005,rim-.005,f),.12*f]);
+        }
+        const lip=Math.max(rim+.002,wall(.354)+.0025,wall(.359)+.0025);
+        path.push([.3812,rim,.136],[.378,rim+.0025,.15],[.372,lip,.17],[.362,lip,.19]);
+        let r=lip, y=.362, time=.19;
         for(let j=0;j<20;j++){
           const h=.354-j*.012, next=wall(h);
           if((j>0 && next<r-.007) || next<.13) break;
@@ -567,7 +574,11 @@
         const {x,z,width,delay,path,detach}=lane;
         path.forEach(([h,r,travel],j)=>{
           const local=t-travel, phase=local*(4+i*.27)+i*3;
-          const q=flux(local,delay,phase);
+          // Only water already beyond the lip can drain after the level falls.
+          const sourceLevel=waterLevel(t-Math.max(0,travel-.14));
+          const supply=sstep(SEAT_TOP_Y+.0001,SEAT_TOP_Y+.002,sourceLevel);
+          const runoff=sstep(.14,.205,travel)*.10*Math.exp(-2.4*Math.max(0,local-8.8));
+          const q=flux(local,delay,phase)*Math.max(supply,runoff*sstep(8.5,8.8,local));
           const drop=Math.max(0,travel-detach);
           const speed=.5+9.8*drop;
           const landing=1-sstep(.003,.029,h);
@@ -584,9 +595,12 @@
             const k=(i*rows+j)*cols+c, u=uv[k*2], side=drift+w*.5*u;
             const radius=r-side*side/(2*r)+filmDepth*(1-u*u)+landing*.004;
             xyz[k*3]=x*radius+z*side;
-            xyz[k*3+1]=h+(j<2?(Math.max(.3816,s.level)-.382)*(2-j)*.49:0)-landing*.0005;
+            const crest=Math.max(.3818,s.level+.00035);
+            const top=lerp(crest,.3819,sstep(0,6,j))+.00045*(1-u*u);
+            xyz[k*3+1]=j<=6?top:h-landing*.0005;
             xyz[k*3+2]=BOWL_CZ+z*radius-x*side;
-            wet[k]=sstep(0,.17,q)*(.85+.15*Math.cos(u*6+phase));
+            const exposed=j>=7?1:lerp(1-sstep(.3815,.383,s.level),1,sstep(4,7,j));
+            wet[k]=exposed*sstep(0,.17,q)*sstep(0,1.5,j)*(.85+.15*Math.cos(u*6+phase));
           }
         });
       });
@@ -825,10 +839,7 @@
       return O + 0.025 * Math.exp(-d * 6) * Math.abs(Math.sin(d * 11));
     }
 
-    function computeState(t) {
-      const s = {};
-      s.lid = lidAngle(t);
-
+    function waterLevel(t) {
       // 수위: 서서히 차오름 → 시트 위로 얇게 넘침 → 잦아듦 → (반복 전) 빠짐
       let L;
       if (t < 2) L = REST_LEVEL;
@@ -838,7 +849,14 @@
       else if (t < 8) L = lerp(0.383, 0.386, sstep(6.7, 7.4, t));
       else if (t < cfg.cycle) L = lerp(0.386, 0.372, sstep(8, cfg.cycle, t));
       else L = lerp(0.372, REST_LEVEL, easeInOut((t - cfg.cycle) / (cfg.recover - 0.3)));
-      s.level = L;
+      return L;
+    }
+
+    function computeState(t) {
+      const s = {};
+      s.lid = lidAngle(t);
+
+      s.level = waterLevel(t);
 
       s.agit = 0.0006 + 0.0009 * env(t, 2.3, 3.2, 6.6, 8.5) + 0.0008 * env(t, cfg.cycle, cfg.cycle + 0.4, LOOP - 0.8, LOOP);
       s.bubble = 0.08 * env(t, 0.6, 1.2, 1.6, 2.2) + 0.3 * env(t, 4.0, 4.6, 7.0, 8.5)
