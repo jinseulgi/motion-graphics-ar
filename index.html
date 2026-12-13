@@ -330,6 +330,8 @@
       uPR: { value: 0 },
       uPAmt: { value: 0 },
       uInflow: { value: 0 },
+      uWaterTime: { value: 0 },
+      uPools: { value: Array.from({length:8},()=>new THREE.Vector4()) },
       uRip: { value: Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, -99, 0)) }
     };
 
@@ -367,6 +369,8 @@
             uniform sampler2D uLive;
             uniform vec2 uScreen, uCover;
             uniform vec4 uRip[8];
+            uniform float uWaterTime;
+            uniform vec4 uPools[8];
             varying vec3 vLocal;
             varying float vExt;
             ${GLSL_NOISE}
@@ -465,7 +469,7 @@
       roughness:.085, ior:1.333, transparent:true, depthWrite:false, side:THREE.DoubleSide
     }, `
       float across=abs(vUv.x);
-      float phase=vUv.y*65.-uTime*10.;
+      float phase=(vUv.y-uTime)*12.;
       float streak=vnoise(vec2(vUv.x*4.,phase*.44));
       wH=.00027*streak+.00019*sin(phase+vUv.x*5.)+.00034*smoothstep(.74,1.,across);
       diffuseColor.rgb=mix(uTint*.64,vec3(.59,.57,.53),streak*.46);
@@ -514,7 +518,9 @@
           const sec=fall*f;
           path.push([y-.5*sec-4.9*sec*sec,r+.002+.064*sec,time+sec]);
         }
-        tracks.push({x,z,width,delay,path,detach:time});
+        const end=path[rows-1][1];
+        tracks.push({x,z,width,delay,path,detach:time,volume:0,rate:0,
+          cx:x*end,cz:BOWL_CZ+z*end,impactX:0,impactZ:0,nextHit:0});
         for(let j=0;j<rows;j++)for(let c=0;c<cols;c++){
           const k=(i*rows+j)*cols+c;
           uv[k*2]=2*c/(cols-1)-1; uv[k*2+1]=path[j][2];
@@ -523,27 +529,44 @@
       });
       film.setIndex(indices);
     }
+    // Each cross section receives the upstream flux after its travel time.
+    // A thin residual film drains more slowly than the main sheet.
+    function flux(local,delay,phase){
+      const age=local-6.55-delay;
+      const tail=Math.max(0,local-8.65-delay*.42);
+      return sstep(0,.32,age)*Math.exp(-1.08*tail*tail/(.66+tail))*
+        (1-sstep(11.2,12.02,local))*(1+.115*Math.sin(phase)+.058*Math.sin(phase*1.71));
+    }
     function updateFilm(s,t){
-      sheet.visible=t>6.55&&t<10.95;
-      if(!sheet.visible)return;
-      tracks.forEach(({x,z,width,delay,path,detach},i)=>{
+      sheet.visible=t>6.55 && t<12.49;
+      if(!sheet.visible){
+        for(const lane of tracks) lane.rate=0;
+        return;
+      }
+      tracks.forEach((lane,i)=>{
+        const {x,z,width,delay,path,detach}=lane;
         path.forEach(([h,r,travel],j)=>{
           const local=t-travel, phase=local*(4+i*.27)+i*3;
-          const flow=env(local,6.55+delay,6.77+delay,8.45+delay,9.73+delay);
+          const q=flux(local,delay,phase);
           const drop=Math.max(0,travel-detach);
-          const pulse=Math.sin(phase*2.7+i)+.49*Math.sin(phase*4.9);
-          const strand=1-sstep(.006,.095,drop)*sstep(.27,1.15,pulse)*(.98-sstep(.013,.04,width)*.52);
-          const w=width*flow*strand*(1+.29*Math.sin(phase)+.19*Math.sin(phase*2.31))/
-            Math.sqrt(1+travel*2+drop*24);
-          const drift=.003*Math.sin(i+travel*11)+.0016*Math.sin(phase)
-            +drop*.026*Math.sin(i*2+local*3.5);
+          const speed=.5+9.8*drop;
+          const landing=1-sstep(.003,.029,h);
+          const w=width*Math.sqrt(.5*q/speed)*(1-.23*sstep(0,.18,travel))*(1+1.55*landing);
+          const drift=.0025*Math.sin(i+Math.min(travel,detach)*11)+.0014*Math.sin(phase)
+            +drop*.012*Math.sin(i*2+local*3.5);
+          const filmDepth=Math.sqrt(q)*(.00165+.00026*Math.sin(phase))*(1-landing);
+          if(j===rows-1){
+            lane.rate=width*q;
+            lane.impactX=x*r+z*drift;
+            lane.impactZ=BOWL_CZ+z*r-x*drift;
+          }
           for(let c=0;c<cols;c++){
             const k=(i*rows+j)*cols+c, u=uv[k*2], side=drift+w*.5*u;
-            const radius=r-side*side/(2*r)+flow*(1-u*u)*(.0017+.0006*Math.sin(phase+u*4));
+            const radius=r-side*side/(2*r)+filmDepth*(1-u*u)+landing*.004;
             xyz[k*3]=x*radius+z*side;
-            xyz[k*3+1]=h+(j<2?(s.level-.382)*flow*(2-j)*.38:0);
+            xyz[k*3+1]=h+(j<2?(Math.max(.3816,s.level)-.382)*(2-j)*.49:0)-landing*.0005;
             xyz[k*3+2]=BOWL_CZ+z*radius-x*side;
-            wet[k]=flow*strand*(.84+.16*Math.cos(u*6+phase));
+            wet[k]=sstep(0,.17,q)*(.85+.15*Math.cos(u*6+phase));
           }
         });
       });
@@ -556,13 +579,26 @@
       transparent:true,depthWrite:false,roughness:.10,ior:1.333
     },`
       vec2 p=vLocal.xz;
-      float border=vExt+.039*(vnoise(p*24.)-.5)+.012*(vnoise(p*61.)-.5);
+      float dist=1., contactWave=0.;
+      for(int n=0;n<8;n++){
+        vec4 pool=uPools[n];
+        if(pool.z>0.){
+          float d=length(p-pool.xy);
+          float delta=d-pool.z;
+          if(d<.057 && pool.w>0.) contactWave+=.00082*pool.w*(1.-smoothstep(.005,.057,d))*
+            sin(278.*d-uWaterTime*31.+float(n));
+          float k=min(.036,pool.z*.36);
+          float overlap=max(0.,k-abs(dist-delta));
+          dist=min(dist,delta)-.25*overlap*overlap/k;
+        }
+      }
+      float border=1.+dist*2.8+.039*(vnoise(p*24.)-.5)+.012*(vnoise(p*61.)-.5);
       float fill=1.-smoothstep(.93,1.,border);
       float lip=smoothstep(.84,.98,border);
-      wH=.00074*lip+.00015*vnoise(p*43.+uTime*.28);
+      wH=contactWave+.00074*lip+.00015*vnoise(p*43.+uWaterTime*.28);
       for(int i=0;i<8;i++){
         vec4 hit=uRip[i];
-        float age=uTime-hit.z;
+        float age=uWaterTime-hit.z;
         if(age>=0.&&age<.62){
           float d=distance(p,hit.xy)-age*.255;
           wH+=hit.w*sin(d*246.)*(1.-smoothstep(.0,.035,abs(d)))*(1.-age/.62);
@@ -573,29 +609,25 @@
       wSpecA=fill*uPAmt*.86;
     `);
     puddleMat.defines.FLOOR_WATER=1;
-    const poolGeo=new THREE.RingGeometry(.001,1,112,12);
+    const poolGeo=new THREE.PlaneGeometry(1.36,1.16);
     poolGeo.rotateX(-Math.PI/2);
-    const poolPos=poolGeo.attributes.position, poolBase=poolPos.array.slice();
-    const fractions=new Float32Array(poolPos.count);
-    for(let i=0;i<fractions.length;i++) fractions[i]=Math.hypot(poolPos.getX(i),poolPos.getZ(i))*1.05;
-    poolGeo.setAttribute('aExt',new THREE.BufferAttribute(fractions,1));
+    poolGeo.translate(0,.003,.51);
+    poolGeo.setAttribute('aExt',new THREE.BufferAttribute(new Float32Array(4),1));
     const puddle=new THREE.Mesh(poolGeo,puddleMat);
-    puddle.frustumCulled=false; puddle.renderOrder=3; toiletGroup.add(puddle);
-    function updatePool(s,t){
-      puddle.visible=t>7.16&&s.puddleAmt>0;
-      if(!puddle.visible)return;
-      const growth=sstep(7.16,7.64,t);
-      for(let j=0;j<=112;j++){
-        const a=j*Math.PI/56;
-        const edge=.105*Math.sin(3*a+.3)+.069*Math.cos(7*a)+.032*Math.sin(13*a+t*.41)+.021*Math.sin(23*a);
-        const radius=(.142+.107*growth+Math.max(0,s.puddleR-.18))*(1+edge*growth);
-        for(let i=j;i<fractions.length;i+=113){
-          const f=fractions[i];
-          poolPos.setXYZ(i,poolBase[3*i]*radius,.001+.0022*growth*(1-sstep(.85,1.04,f)),
-            BOWL_CZ+.029+poolBase[3*i+2]*radius);
-        }
-      }
-      poolPos.needsUpdate=true;
+    puddle.renderOrder=3; puddle.visible=false; toiletGroup.add(puddle);
+
+    function updatePool(dt){
+      let total=0;
+      tracks.forEach((lane,i)=>{
+        // Width × film thickness × velocity integrated over the frame.
+        lane.volume+=lane.rate*.0016*.5*dt;
+        total+=lane.volume;
+        const area=lane.volume/.00049;
+        const radius=.447*Math.sqrt(1-Math.exp(-area/(Math.PI*.447*.447)));
+        U.uPools.value[i].set(lane.cx,lane.cz,radius,lane.rate/lane.width);
+      });
+      puddle.visible=total>0;
+      U.uPAmt.value=sstep(0,.000002,total);
     }
 
     // ④ 접지 그림자 (햇빛 그림자 + 바닥 닿는 곳 어둡게)
@@ -681,7 +713,7 @@
           float diff = .6 + .4*max(dot(n, uLight), 0.);
           float spec = pow(max(dot(reflect(-uLight, n), vec3(0., 0., 1.)), 0.), 30.);
           vec3 col = uColor*diff + vec3(spec*.8);
-          float a = .45 * (1. - smoothstep(.55, 1., r2));
+          float a = .45 * vLife * (1. - smoothstep(.55, 1., r2));
           gl_FragColor = vec4(col, a);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -866,7 +898,7 @@
       bowlGeo.attributes.position.needsUpdate = true;
       bowlGeo.computeVertexNormals();
       updateFilm(s,t);
-      updatePool(s,t);
+
       renderer.getDrawingBufferSize(U.uScreen.value);
       if(video.readyState>=2 && video.videoWidth){
         U.uLive.value=liveWater;
@@ -877,33 +909,39 @@
 
     let impactBudget = 0;
     function updateParticles(s, t, dt) {
-      if(Math.random()<s.drip*dt && tracks.length){
-        const lane=tracks[Math.floor(Math.random()*tracks.length)];
-        const [y,r]=lane.path.find(pt=>pt[2]===lane.detach);
-        const offset=lane.width*(Math.random()-.5);
-        spawn(lane.x*r+lane.z*offset,y,BOWL_CZ+lane.z*r-lane.x*offset,
-          lane.x*.065,-.5,lane.z*.065,.002+Math.random()*.0024);
+      const now=U.uWaterTime.value;
+      impactBudget=Math.min(impactBudget+dt*12,4);
+      for(const lane of tracks){
+        if(lane.rate<.001 || now<lane.nextHit)continue;
+        const q=lane.rate/lane.width;
+        lane.nextHit=now+(.5+.37*Math.random())/Math.sqrt(q);
+        const x=lane.impactX, z=lane.impactZ;
+        addRipple(x,z,.00105*Math.min(1,q*1.4),now);
+        if(q>.35){
+          // Low secondary beads only, with less than 5 mm of rise.
+          const angle=Math.random()*Math.PI*2;
+          spawn(x,.003,z,Math.sin(angle)*.17,.22+.085*Math.random(),
+            Math.cos(angle)*.17,.002+.0017*Math.random());
+          if(impactBudget>=1){impactBudget-=1;sfx.drip();}
+        }
       }
-      if(t>7.35&&t<10 && Math.floor(t*11)!==Math.floor((t-dt)*11)){
-        const lane=tracks[Math.floor(t*11)%tracks.length];
-        const r=lane.path[rows-1][1];
-        if(t>6.6+lane.delay+lane.path[rows-1][2])
-          addRipple(lane.x*r,BOWL_CZ+lane.z*r,.00105,t);
-      }
-      // 이동 + 바닥에 닿으면 작은 파문
-      impactBudget = Math.min(impactBudget + dt * 12, 4);
-      for (let i = 0; i < PMAX; i++) {
-        if (pLife[i] <= 0) continue;
-        const k = i * 3;
-        pVel[k + 1] -= 9.8 * dt;
-        const x = pPos[k] + pVel[k] * dt, y = pPos[k + 1] + pVel[k + 1] * dt, z = pPos[k + 2] + pVel[k + 2] * dt;
-        if (y <= 0.004) {
-          pLife[i] = 0;
-          if (puddle.visible) addRipple(x, z, 0.0004, t);
-          if (impactBudget >= 1) { impactBudget -= 1; sfx.drip(); }
+      for(let i=0;i<PMAX;i++){
+        if(pLife[i]<=0)continue;
+        const k=i*3;
+        if(pPos[k+1]<=.00301 && pVel[k+1]<0){
+          pLife[i]=Math.max(0,pLife[i]-dt*9);
           continue;
         }
-        pPos[k] = x; pPos[k + 1] = y; pPos[k + 2] = z;
+        pPos[k]+=pVel[k]*dt;
+        pPos[k+2]+=pVel[k+2]*dt;
+        pPos[k+1]+=pVel[k+1]*dt-4.9*dt*dt;
+        pVel[k+1]-=9.8*dt;
+        if(pPos[k+1]<=.003){
+          pPos[k+1]=.003;
+          pVel[k]=pVel[k+2]=0;
+          pVel[k+1]=-.001;
+          pLife[i]=.7;
+        }
       }
       pGeo.attributes.iPos.needsUpdate = true;
       pGeo.attributes.iVel.needsUpdate = true;
@@ -1071,6 +1109,8 @@
 
     function restartAnimation() {
       cycleT = 0;
+      U.uWaterTime.value=0;
+      for(const lane of tracks){lane.volume=0;lane.nextHit=0;}
       clearParticles();
       clearRipples();
     }
@@ -1110,7 +1150,7 @@
       if (placed) {
         const prevT = cycleT;
         cycleT += dt;
-        if (cycleT >= LOOP) { cycleT -= LOOP; clearRipples(); }
+        if (cycleT >= LOOP) cycleT -= LOOP;
         const t = cycleT;
         const s = computeState(t);
         currentPhase = s.phase;
@@ -1126,7 +1166,8 @@
         U.uSkinAmt.value = s.skinAmt;
         U.uFlowV.value = s.flowV;
         U.uPR.value = s.puddleR;
-        U.uPAmt.value = s.puddleAmt*sstep(7.16,7.43,t);
+        U.uWaterTime.value+=dt;
+        updatePool(dt);
         U.uInflow.value = s.inflow;
 
         updateParticles(s, t, dt);
