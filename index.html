@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>공원 AR</title>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.181.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.181.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: #000;
+      overflow: hidden;
+      font-family: sans-serif;
+    }
+
+    /* z-index: 3D 캔버스가 999 이므로 화면 UI 는 그보다 크게 둡니다 */
+    #status {
+      position: fixed;
+      top: 15px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2000;
+      padding: 10px 16px;
+      color: white;
+      background: #222c;
+      border-radius: 20px;
+      font-size: 13px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    #startButton {
+      display: none;
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 2000;
+      padding: 16px 26px;
+      border: 0;
+      border-radius: 12px;
+      background: white;
+      font-size: 17px;
+    }
+
+    #soundButton {
+      display: none;
+      position: fixed;
+      top: 60px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2000;
+      padding: 10px 18px;
+      border: 0;
+      border-radius: 20px;
+      background: white;
+      color: #222;
+      font-size: 14px;
+      font-weight: bold;
+      touch-action: manipulation;
+    }
+
+    #controls {
+      position: fixed;
+      bottom: 25px;
+      left: 0;
+      right: 0;
+      z-index: 2000;
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    #controls button {
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 20px;
+      background: #000;
+      color: white;
+      font-size: 13px;
+      white-space: nowrap;
+      touch-action: manipulation;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="status">AR 준비 중...</div>
+
+  <button id="startButton">카메라 시작</button>
+  <button id="soundButton">소리 켜기</button>
+
+  <div id="controls">
+    <button id="reset">초기화</button>
+  </div>
+
+  <script type="module">
+
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+    const status = document.getElementById("status");
+    const startButton = document.getElementById("startButton");
+    const soundButton = document.getElementById("soundButton");
+    const resetButton = document.getElementById("reset");
+
+
+    // 설정 제일중요!!!!!!!
+    const cfg = {
+      modelFile: "./Toilet.glb",  // 모델 변경시 여기! (GitHub Pages 는 대소문자 구분)
+
+      eyeHeight: 1.4,       // 폰을 든 높이(m) 사람의 시선값!!! 바닥 = 폰보다 이만큼 아래
+      viewAngle: 45,        // 변기 안쪽을 이 각도(°)로 내려다보는 거리에 배치
+      cameraFov: 67,        // 폰 후면 카메라의 긴 변 화각(°). 변기가 배경과 따로 미끄러지면 조정
+
+      cycle: 10,            // 역류 애니메이션 길이(초)
+      recover: 2.5,         // 끝난 뒤 물이 빠지고 처음 상태로 돌아가는 시간(초)
+      sensorWait: 1.5,      // 방향 센서 값이 이 시간(초) 안에 안 오면 드래그로 둘러보기
+      maxPixelRatio: 2      // 화면 해상도 상한 (끊기면 1.5 로)
+    };
+    const LOOP = cfg.cycle + cfg.recover;
+
+
+    // ─────────────────────────────────────────────
+    // Toilet.glb 실측값 (모델 좌표, m)
+    //  - 뚜껑(ToiletSeatCover)·시트는 경첩 (0, 0.370, 0.224) 기준 X축 회전, 뚜껑 0° = 시트 위에 닫힘
+    //  - 아래 표: 변기 안쪽 벽까지의 거리. 중심 (x 0, z 0.405) 에서 48방향, 높이 0.19~0.355m
+    //    (0° = 앞쪽 +z, 시계 반대로 7.5° 간격). 물 표면을 이 벽에 맞춰 그려서 본체를 뚫지 않음
+    // ─────────────────────────────────────────────
+    const BOWL_CX = 0, BOWL_CZ = 0.405;
+    const RIM_Y = 0.355, SEAT_TOP_Y = 0.381, REST_LEVEL = 0.20;
+    const BOWL_LEVELS = [.190,.205,.220,.235,.250,.265,.280,.295,.310,.325,.340,.355];
+    const BOWL_R = [
+      [.061,.061,.061,.061,.061,.062,.062,.062,.063,.063,.064,.065,.067,.068,.070,.072,.075,.077,.079,.081,.082,.083,.084,.084,.085,.084,.084,.083,.082,.081,.079,.077,.075,.072,.070,.068,.067,.065,.064,.063,.063,.062,.062,.062,.061,.061,.061,.061],
+      [.082,.081,.081,.082,.081,.081,.080,.080,.079,.079,.080,.080,.081,.082,.083,.084,.085,.087,.089,.090,.091,.091,.091,.091,.091,.091,.091,.091,.091,.090,.089,.087,.085,.084,.083,.082,.081,.080,.080,.079,.079,.080,.080,.081,.081,.082,.081,.081],
+      [.097,.097,.096,.096,.096,.095,.094,.093,.092,.091,.091,.091,.091,.092,.093,.094,.095,.096,.098,.099,.100,.100,.099,.099,.100,.099,.099,.100,.100,.099,.098,.096,.095,.094,.093,.092,.091,.091,.091,.091,.092,.093,.094,.095,.096,.096,.096,.097],
+      [.112,.111,.111,.111,.110,.108,.106,.105,.104,.102,.102,.101,.102,.102,.102,.103,.105,.106,.107,.108,.108,.109,.108,.108,.108,.108,.108,.109,.108,.108,.107,.106,.105,.103,.102,.102,.102,.101,.102,.102,.104,.105,.106,.108,.110,.111,.111,.111],
+      [.127,.126,.125,.125,.123,.121,.119,.116,.115,.113,.112,.112,.111,.111,.112,.113,.114,.115,.116,.117,.117,.118,.117,.117,.117,.117,.117,.118,.117,.117,.116,.115,.114,.113,.112,.111,.111,.112,.112,.113,.115,.116,.119,.121,.123,.125,.125,.126],
+      [.138,.137,.136,.135,.134,.131,.128,.125,.123,.122,.120,.119,.119,.119,.120,.121,.123,.124,.126,.127,.129,.129,.129,.129,.129,.129,.129,.129,.129,.127,.126,.124,.123,.121,.120,.119,.119,.119,.120,.122,.123,.125,.128,.131,.134,.135,.136,.137],
+      [.150,.149,.148,.146,.144,.141,.137,.134,.132,.130,.128,.127,.128,.127,.128,.130,.131,.133,.136,.138,.140,.140,.140,.141,.141,.141,.140,.140,.140,.138,.136,.133,.131,.130,.128,.127,.128,.127,.128,.130,.132,.134,.137,.141,.144,.146,.148,.149],
+      [.167,.166,.164,.162,.160,.155,.151,.147,.144,.142,.140,.139,.139,.139,.140,.142,.144,.147,.150,.153,.156,.157,.157,.157,.158,.157,.157,.157,.156,.153,.150,.147,.144,.142,.140,.139,.139,.138,.140,.142,.144,.147,.151,.155,.159,.162,.164,.166],
+      [.162,.161,.161,.160,.157,.154,.150,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.149,.151,.153,.154,.153,.153,.154,.153,.153,.154,.153,.151,.149,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.150,.154,.157,.160,.161,.161],
+      [.162,.161,.160,.160,.157,.154,.150,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.149,.151,.153,.154,.153,.153,.154,.153,.153,.154,.153,.151,.149,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.150,.154,.157,.160,.160,.161],
+      [.162,.161,.160,.160,.157,.154,.150,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.149,.151,.153,.154,.153,.153,.154,.153,.153,.154,.153,.151,.149,.146,.143,.141,.139,.138,.138,.138,.139,.141,.143,.146,.150,.154,.157,.160,.160,.161],
+      [.169,.168,.167,.165,.163,.160,.156,.152,.150,.148,.146,.145,.145,.145,.146,.147,.149,.150,.152,.154,.155,.156,.155,.155,.156,.155,.155,.156,.155,.154,.152,.150,.149,.147,.146,.145,.145,.145,.146,.148,.150,.153,.156,.160,.163,.165,.167,.168]
+    ];
+    const SEAT_IN_R = [.144,.142,.139,.135,.130,.124,.120,.116,.113,.111,.109,.109,.109,.111,.113,.115,.119,.122,.124,.126,.127,.127,.127,.127,.127,.127,.127,.127,.127,.126,.124,.122,.119,.115,.113,.111,.109,.109,.109,.111,.113,.116,.120,.124,.130,.135,.139,.142];
+    const SEAT_OUT_R = [.197,.195,.194,.192,.189,.185,.183,.180,.177,.176,.174,.175,.175,.176,.179,.182,.186,.190,.196,.204,.216,.203,.197,.193,.191,.193,.197,.203,.216,.204,.196,.190,.186,.182,.179,.176,.175,.175,.174,.176,.177,.180,.183,.185,.189,.192,.194,.195];
+    const NA = 48;
+    const SIN = [], COS = [];
+    for (let a = 0; a < NA; a++) { SIN.push(Math.sin(a * Math.PI * 2 / NA)); COS.push(Math.cos(a * Math.PI * 2 / NA)); }
+
+
+    // 유틸
+    const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+    const easeInOut = (t) => { t = clamp(t, 0, 1); return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; };
+    // a~b 동안 올라가고, b~c 유지, c~d 동안 내려가는 0~1 값
+    const env = (t, a, b, c, d) => sstep(a, b, t) * (1 - sstep(c, d, t));
+
+    function bowlRadius(h, a) {
+      const k = clamp((h - BOWL_LEVELS[0]) / 0.015, 0, BOWL_LEVELS.length - 1);
+      const i = Math.min(Math.floor(k), BOWL_LEVELS.length - 2);
+      return lerp(BOWL_R[i][a], BOWL_R[i + 1][a], k - i);
+    }
+
+
+    // ─────────────────────────────────────────────
+    // 렌더러 · 장면 · 카메라
+    // ─────────────────────────────────────────────
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cfg.maxPixelRatio));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x000000, 0);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.0;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.cssText = "position:fixed;inset:0;width:100%;height:100%;z-index:999;touch-action:none;";
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.03, 100);
+    camera.rotation.order = "YXZ";
+
+    // 반사용 환경광 (물·금속 부품이 검게 보이지 않게)
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.55;
+
+    scene.add(new THREE.HemisphereLight(0xe4ecff, 0x6a604c, 0.75));
+
+    // 카메라 배경
+    const video = document.createElement("video");
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
+    video.setAttribute("autoplay", "");
+    video.muted = true;
+    video.style.cssText = "position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;background:#000;";
+    document.body.insertBefore(video, document.body.firstChild);
+
+    // 화면 화각을 카메라 영상(object-fit: cover)에 맞춤
+    function updateCameraFov() {
+      const W = window.innerWidth, H = window.innerHeight;
+      camera.aspect = W / H;
+      const vw = video.videoWidth || (W < H ? 720 : 1280);
+      const vh = video.videoHeight || (W < H ? 1280 : 720);
+      const tanLong = Math.tan(THREE.MathUtils.degToRad(cfg.cameraFov) / 2);
+      const tanVideoV = vh >= vw ? tanLong : tanLong * vh / vw;
+      const scale = Math.max(W / vw, H / vh);
+      camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(tanVideoV * H / (vh * scale)));
+      camera.updateProjectionMatrix();
+    }
+    updateCameraFov();
+
+    window.addEventListener("resize", () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      updateCameraFov();
+    });
+
+
+    // ─────────────────────────────────────────────
+    // 방향 센서 (자이로 기반 상대 방향 → 나침반 흔들림 없이 변기가 제자리에 고정)
+    // ─────────────────────────────────────────────
+    const orient = { alpha: 0, beta: 0, gamma: 0, has: false };
+    const targetQuat = new THREE.Quaternion();
+    const _euler = new THREE.Euler();
+    const _q0 = new THREE.Quaternion();
+    const _q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+    const _zee = new THREE.Vector3(0, 0, 1);
+    let sensorMode = "wait";          // wait | sensor | drag
+    const drag = { yaw: 0, pitch: -THREE.MathUtils.degToRad(cfg.viewAngle), active: false, x: 0, y: 0 };
+
+    function onDeviceOrientation(e) {
+      if (e.alpha === null && e.beta === null && e.gamma === null) return;
+      orient.alpha = e.alpha || 0;
+      orient.beta = e.beta || 0;
+      orient.gamma = e.gamma || 0;
+      orient.has = true;
+    }
+
+    function screenAngle() {
+      const a = (screen.orientation && screen.orientation.angle) ?? window.orientation ?? 0;
+      return THREE.MathUtils.degToRad(a || 0);
+    }
+
+    function updateCameraRotation(dt) {
+      if (sensorMode === "sensor" && orient.has) {
+        const d2r = THREE.MathUtils.degToRad;
+        _euler.set(d2r(orient.beta), d2r(orient.alpha), -d2r(orient.gamma), "YXZ");
+        targetQuat.setFromEuler(_euler);
+        targetQuat.multiply(_q1);
+        targetQuat.multiply(_q0.setFromAxisAngle(_zee, -screenAngle()));
+        const k = 1 - Math.exp(-dt * 30);   // 아주 약한 흔들림 보정
+        camera.quaternion.slerp(targetQuat, k);
+      } else if (sensorMode !== "sensor") {
+        camera.rotation.set(drag.pitch, drag.yaw, 0, "YXZ");
+      }
+    }
+
+    // 센서가 없을 때만: 화면을 끌어서 둘러보기
+    renderer.domElement.addEventListener("pointerdown", (e) => {
+      drag.active = true; drag.x = e.clientX; drag.y = e.clientY;
+    });
+    window.addEventListener("pointerup", () => { drag.active = false; });
+    window.addEventListener("pointermove", (e) => {
+      if (!drag.active || sensorMode === "sensor") return;
+      drag.yaw += (e.clientX - drag.x) * 0.005;
+      drag.pitch = clamp(drag.pitch + (e.clientY - drag.y) * 0.005, -1.45, 1.2);
+      drag.x = e.clientX; drag.y = e.clientY;
+    });
+
+
+    // ─────────────────────────────────────────────
+    // 무대: 변기 + 물 + 바닥 (사용자 앞 바닥에 배치)
+    // ─────────────────────────────────────────────
+    const stage = new THREE.Group();     // 월드에 고정되는 위치/방향
+    stage.visible = false;
+    scene.add(stage);
+
+    const toiletGroup = new THREE.Group();   // 모델 좌표 그대로 (m)
+    stage.add(toiletGroup);
+
+    const sun = new THREE.DirectionalLight(0xfff4e2, 2.3);
+    sun.position.set(0.9, 2.4, 1.6);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.camera.left = -1.1; sun.shadow.camera.right = 1.1;
+    sun.shadow.camera.top = 1.1; sun.shadow.camera.bottom = -1.1;
+    sun.shadow.camera.near = 0.5; sun.shadow.camera.far = 6;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.015;
+    sun.shadow.radius = 4;
+    stage.add(sun);
+    sun.target.position.set(0, 0.2, 0.3);
+    stage.add(sun.target);
+
+    // 물 색: 맑고 투명한 물에 연한 녹갈색이 은은하게 (참고 #A5AD91)
+    const WATER_TINT = new THREE.Color("#A5AD91");
+
+    // 물에만 쓰는 바깥 하늘 반사 (변기 도기 재질은 기존 환경광 그대로)
+    const skyEnv = (() => {
+      const sky = new THREE.Scene();
+      sky.add(new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({
+        side: THREE.BackSide,
+        depthWrite: false,
+        vertexShader: `varying vec3 vDir;
+          void main(){ vDir = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+        fragmentShader: `varying vec3 vDir;
+          void main(){
+            float y = vDir.y;
+            vec3 zenith = vec3(.40,.56,.82), horizon = vec3(.84,.87,.88), ground = vec3(.24,.26,.19);
+            vec3 c = y > 0. ? mix(horizon, zenith, pow(y, .6)) : mix(horizon*.75, ground, pow(-y, .45));
+            vec3 sunDir = normalize(vec3(.35, .75, .55));
+            float sd = max(dot(vDir, sunDir), 0.);
+            c += vec3(7., 6.6, 6.)*pow(sd, 900.) + vec3(.35, .33, .3)*pow(sd, 10.);
+            gl_FragColor = vec4(c, 1.);
+          }`
+      })));
+      return pmrem.fromScene(sky, 0).texture;
+    })();
+
+    const U = {
+      uTime: { value: 0 },
+      uAgit: { value: 0 },
+      uBubble: { value: 0 },
+      uTint: { value: WATER_TINT },
+      uFront: { value: -1 },
+      uThr: { value: 1 },
+      uSkinAmt: { value: 0 },
+      uFlowV: { value: 0.1 },
+      uPR: { value: 0 },
+      uPAmt: { value: 0 },
+      uInflow: { value: 0 },
+      uRip: { value: Array.from({ length: 16 }, () => new THREE.Vector4(0, 0, -99, 0)) }
+    };
+
+    const GLSL_NOISE = `
+      float hash12(vec2 p){ vec3 p3=fract(vec3(p.xyx)*.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+      vec2 hash22(vec2 p){ vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973)); p3+=dot(p3,p3.yzx+33.33); return fract((p3.xx+p3.yz)*p3.zy); }
+      float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.-2.*f);
+        return mix(mix(hash12(i),hash12(i+vec2(1,0)),u.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),u.x), u.y); }
+      float fbm(vec2 p){ float s=0., a=.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.03+vec2(1.7,9.2); a*=.5; } return s; }
+    `;
+    // 높이값 wH 로 표면 법선을 흔들어 잔물결을 만듦 (반사·굴절이 함께 일렁임)
+    const GLSL_BUMP = `
+      { vec3 sp=-vViewPosition; vec3 sx=dFdx(sp), sy=dFdy(sp);
+        vec3 R1=cross(sy,normal), R2=cross(normal,sx); float det=dot(sx,R1);
+        vec3 grad=sign(det)*(dFdx(wH)*R1+dFdy(wH)*R2);
+        normal=normalize(abs(det)*normal-grad); }
+    `;
+
+    let waterMatCount = 0;
+    function waterMaterial(Cls, opts, fragColor) {
+      const mat = new Cls(Object.assign({
+        color: 0xffffff, roughness: 0.04, metalness: 0.0, envMap: skyEnv, envMapIntensity: 1.0
+      }, opts));
+      const key = "water" + (waterMatCount++);
+      mat.customProgramCacheKey = () => key;   // 물 재질마다 셰이더를 따로 쓰게 함
+      mat.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, U);
+        shader.vertexShader = shader.vertexShader
+          .replace("void main() {", "varying vec3 vLocal;\nattribute float aExt;\nvarying float vExt;\nvoid main() {")
+          .replace("#include <begin_vertex>", "#include <begin_vertex>\nvLocal = position;\nvExt = aExt;");
+        shader.fragmentShader = shader.fragmentShader
+          .replace("void main() {", `
+            uniform float uTime, uAgit, uBubble, uFront, uThr, uSkinAmt, uFlowV, uPR, uPAmt, uInflow;
+            uniform vec3 uTint;
+            uniform vec4 uRip[16];
+            varying vec3 vLocal;
+            varying float vExt;
+            ${GLSL_NOISE}
+            void main() {
+              float wH = 0.0; float wRough = ${mat.roughness.toFixed(3)}; float wEmit = 0.0; float wSpecA = 0.0;`)
+          .replace("#include <color_fragment>", "#include <color_fragment>\n" + fragColor)
+          .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor = wRough;")
+          .replace("#include <normal_fragment_maps>", "#include <normal_fragment_maps>\n" + GLSL_BUMP)
+          .replace("#include <emissivemap_fragment>", "#include <emissivemap_fragment>\ntotalEmissiveRadiance += vec3(wEmit);")
+          .replace("#include <opaque_fragment>", `
+            // 얇은 물: 반사가 강한 곳은 덜 투명하게 (하늘빛 반사가 살아 있도록)
+            diffuseColor.a = clamp(diffuseColor.a + wSpecA * dot(reflectedLight.directSpecular + reflectedLight.indirectSpecular, vec3(.3,.59,.11)), 0., 1.);
+            #include <opaque_fragment>`);
+      };
+      return mat;
+    }
+
+
+    // ① 변기 안 물 (수위·잔물결·미세 기포)
+    const NR = 16;
+    const RING_F = [];
+    for (let i = 0; i < NR; i++) RING_F.push(Math.pow((i + 1) / NR, 1.25));
+    const bowlGeo = new THREE.BufferGeometry();
+    const bowlPos = new Float32Array((1 + NA * (NR + 1)) * 3);
+    bowlGeo.setAttribute("position", new THREE.BufferAttribute(bowlPos, 3).setUsage(THREE.DynamicDrawUsage));
+    {
+      // aExt = 중심에서 벽까지의 비율 (0 중심 ~ 1 벽) → 벽에 닿는 물 가장자리 표현에 사용
+      const ext = new Float32Array(1 + NA * (NR + 1));
+      for (let a = 0; a < NA; a++) for (let i = 0; i <= NR; i++) ext[1 + a * (NR + 1) + i] = i < NR ? RING_F[i] : 1;
+      bowlGeo.setAttribute("aExt", new THREE.BufferAttribute(ext, 1));
+    }
+    {
+      const idx = [];
+      const v = (a, i) => 1 + a * (NR + 1) + i;
+      for (let a = 0; a < NA; a++) {
+        const a1 = (a + 1) % NA;
+        idx.push(0, v(a, 0), v(a1, 0));
+        for (let i = 0; i < NR; i++) {
+          idx.push(v(a, i), v(a, i + 1), v(a1, i + 1));
+          idx.push(v(a, i), v(a1, i + 1), v(a1, i));
+        }
+      }
+      bowlGeo.setIndex(idx);
+    }
+    // 투과·굴절 재질: 물 너머로 변기 안쪽 도기가 비쳐 보임
+    const bowlMat = waterMaterial(THREE.MeshPhysicalMaterial, {
+      roughness: 0.03, transmission: 0.95, thickness: 0.035, ior: 1.333, envMapIntensity: 1.4,
+      attenuationColor: WATER_TINT, attenuationDistance: 0.14, specularIntensity: 1.0
+    }, `
+      vec2 bp = vLocal.xz;
+      // 미세한 기포: 아주 작은 방울이 드문드문 생겼다 사라짐
+      float bub = 0.0;
+      for (int k = 0; k < 2; k++) {
+        float sc = k == 0 ? 170. : 310.;
+        vec2 g = bp*sc + float(k)*17.3; vec2 id = floor(g), f = fract(g);
+        vec2 c = .3 + .4*hash22(id);
+        float h = hash12(id+3.1);
+        float life = fract(uTime*(.35 + h*.6) + h*7.3);
+        float on = step(h, uBubble*(k==0 ? .35 : .6));
+        float r = .2*sqrt(life)*on + .001;
+        float d = length(f-c);
+        bub = max(bub, on * smoothstep(r, r*.6, d) * smoothstep(r*.2, r*.75, d));
+      }
+      // 투과광에 곱해지므로 연하게 (깊이에 따른 색은 attenuation 이 담당)
+      float edge = smoothstep(.93, 1., vExt);           // 도기 벽에 닿는 물 가장자리(메니스커스)
+      diffuseColor.rgb = mix(vec3(1.), uTint, .4) * (1. - .12*edge);
+      wEmit = bub*.2 + edge*.025;
+      // 작고 잔잔한 물결 두 겹
+      wH = (fbm(bp*38. + vec2(uTime*.5, uTime*.38)) - .5)*(.0003 + uAgit*.09)
+         + (fbm(bp*95. - vec2(uTime*.7, -uTime*.5)) - .5)*.0001
+         + edge*.0006;
+    `);
+    const bowlWater = new THREE.Mesh(bowlGeo, bowlMat);
+    bowlWater.frustumCulled = false;
+    toiletGroup.add(bowlWater);
+
+
+    // ② 넘친 물이 변기 외벽을 타고 흘러내리는 얇은 물막 (모델 표면을 그대로 따라감)
+    const skinMat = waterMaterial(THREE.MeshPhysicalMaterial, {
+      roughness: 0.04, transmission: 0.9, thickness: 0.003, ior: 1.333, envMapIntensity: 1.5,
+      attenuationColor: WATER_TINT, attenuationDistance: 0.14, transparent: true, depthWrite: false
+    }, `
+      vec3 p = vLocal;
+      vec2 q = p.xz - vec2(0., .405);
+      float th = atan(q.x, q.y);
+      vec2 sp = vec2(th*.16, p.y);                       // 둘레 길이(m)·높이(m) 좌표
+      vec2 warp = vec2(fbm(sp*vec2(9., 5.)+3.), fbm(sp*vec2(9., 5.)+8.)) - .5;
+      float n1 = fbm(vec2(th*2.2, 2.7));
+      float front = .384 - uFront*(.65 + .7*n1);         // 흘러내리는 앞머리 (위치마다 속도가 다름)
+      float wetTop = smoothstep(front-.003, front+.002, p.y);
+      float riv = fbm(sp*vec2(14., 2.) + warp*vec2(1.4, .3));
+      float cover = smoothstep(uThr-.08, uThr+.08, riv + .25*smoothstep(.30, .37, p.y));
+      float flow = fbm(sp*vec2(60., 14.) + vec2(warp.x*2., uTime*uFlowV*14.));
+      float bead = exp(-max(p.y-front, 0.)/.01) * wetTop;
+      float T = cover*wetTop*(.7 + .3*flow) + bead*cover*.35;
+      T *= vExt * uSkinAmt * (1. - smoothstep(.372, .380, p.y));
+      if (T < .04) discard;
+      diffuseColor.rgb = mix(vec3(1.), uTint, .35);
+      diffuseColor.a = clamp(T*1.2, 0., .9);
+      wH = (flow*.0009 + bead*.0014)*T;
+    `);
+
+
+    // ③ 바닥에 얇고 잔잔하게 퍼지는 물 (거의 투명, 하늘빛 반사와 젖은 바닥만 보임)
+    const puddleMat = waterMaterial(THREE.MeshStandardMaterial, { roughness: 0.03, transparent: true, depthWrite: false, envMapIntensity: 1.0 }, `
+      vec2 pp = vLocal.xz - vec2(0., .40);
+      vec2 w = pp*3.2 + vec2(fbm(pp*3.1+7.), fbm(pp*3.1+3.))*.9;
+      float edgeN = fbm(w*1.4) - .5;
+      float d = length(pp*vec2(1., .9));
+      float sdf = uPR*(1. + edgeN*.45) - d;
+      float inside = smoothstep(0., .008, sdf);
+      float halo = smoothstep(-.025, 0., sdf)*(1. - inside)*step(.001, uPR);
+      float H = 0.;
+      for (int i = 0; i < 16; i++) {
+        vec4 r = uRip[i];
+        float age = uTime - r.z;
+        if (age > 0. && age < 1.6) {
+          float dd = length(vLocal.xz - r.xy);
+          float ph = dd - age*.22;
+          H += r.w*sin(ph*150.)*exp(-ph*ph*2200.)*exp(-age*2.6);
+        }
+      }
+      H += uInflow*.00012*sin(d*120. - uTime*4.)*exp(-max(d-.18, 0.)*7.);
+      H += .00006*(fbm(vLocal.xz*30. + uTime*.15) - .5);
+      wH = H*inside;
+      diffuseColor.rgb = mix(vec3(.03,.035,.025), uTint*.5, .3);   // 젖어서 살짝 어두워진 바닥 + 연한 녹갈색
+      diffuseColor.a = (inside*(.4 + .08*smoothstep(0., .1, sdf)) + halo*.15) * uPAmt;
+      wSpecA = inside * uPAmt * .6;
+      if (diffuseColor.a < .004) discard;
+      wRough = mix(.5, .03, inside);
+    `);
+    const puddle = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 2.4), puddleMat);
+    puddle.geometry.setAttribute("aExt", new THREE.BufferAttribute(new Float32Array(4).fill(1), 1));
+    // 셰이더에서 정점 좌표(vLocal.xz)를 바닥 좌표로 쓰려고 정점 자체를 눕혀 둠
+    puddle.geometry.rotateX(-Math.PI / 2);
+    puddle.geometry.translate(0, 0, 0.35);
+    puddle.position.y = 0.003;
+    puddle.renderOrder = 3;
+    toiletGroup.add(puddle);
+
+
+    // ④ 접지 그림자 (햇빛 그림자 + 바닥 닿는 곳 어둡게)
+    const shadowPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(4, 4).rotateX(-Math.PI / 2),
+      new THREE.ShadowMaterial({ opacity: 0.38, depthWrite: false })
+    );
+    shadowPlane.receiveShadow = true;
+    shadowPlane.position.y = 0.002;
+    shadowPlane.renderOrder = 2;
+    toiletGroup.add(shadowPlane);
+
+    const aoCanvas = document.createElement("canvas");
+    aoCanvas.width = aoCanvas.height = 256;
+    {
+      const g = aoCanvas.getContext("2d");
+      const grd = g.createRadialGradient(128, 128, 10, 128, 128, 128);
+      grd.addColorStop(0, "rgba(0,0,0,0.85)");
+      grd.addColorStop(0.45, "rgba(0,0,0,0.45)");
+      grd.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = grd;
+      g.fillRect(0, 0, 256, 256);
+    }
+    const aoTex = new THREE.CanvasTexture(aoCanvas);
+    const aoPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.42, 0.62).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ map: aoTex, transparent: true, depthWrite: false, opacity: 0.6, toneMapped: false })
+    );
+    aoPlane.position.set(-0.02, 0.001, 0.3);
+    aoPlane.renderOrder = 1;
+    toiletGroup.add(aoPlane);
+
+
+    // ⑤ 넘친 물이 시트 가장자리에서 바닥으로 똑똑 떨어지는 물방울 — 빠를수록 길게 늘어짐
+    const PMAX = 200;
+    const pPos = new Float32Array(PMAX * 3);
+    const pSize = new Float32Array(PMAX);
+    const pLife = new Float32Array(PMAX);
+    const pVel = new Float32Array(PMAX * 3);
+    const pGeo = new THREE.InstancedBufferGeometry();
+    pGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+    pGeo.setIndex([0, 1, 2, 0, 2, 3]);
+    pGeo.setAttribute("iPos", new THREE.InstancedBufferAttribute(pPos, 3).setUsage(THREE.DynamicDrawUsage));
+    pGeo.setAttribute("iVel", new THREE.InstancedBufferAttribute(pVel, 3).setUsage(THREE.DynamicDrawUsage));
+    pGeo.setAttribute("iSize", new THREE.InstancedBufferAttribute(pSize, 1).setUsage(THREE.DynamicDrawUsage));
+    pGeo.setAttribute("iLife", new THREE.InstancedBufferAttribute(pLife, 1).setUsage(THREE.DynamicDrawUsage));
+    pGeo.instanceCount = PMAX;
+    const pMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uColor: { value: new THREE.Color("#c9cebd") },
+        uLight: { value: new THREE.Vector3(0.3, 0.8, 0.5) },
+        uPx: { value: 0.001 }
+      },
+      vertexShader: `
+        uniform float uPx;
+        attribute vec3 iPos; attribute vec3 iVel; attribute float iSize; attribute float iLife;
+        varying vec2 vUv; varying float vLife;
+        void main(){
+          vLife = iLife;
+          if (iLife <= 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }
+          vec4 mv = modelViewMatrix * vec4(iPos, 1.);
+          vec3 vv = mat3(modelViewMatrix) * iVel;
+          float sp = length(vv.xy);
+          vec2 dir = sp > 1e-4 ? vv.xy / sp : vec2(0., 1.);
+          vec2 perp = vec2(-dir.y, dir.x);
+          float r = max(iSize * .5, 1.1 * uPx * -mv.z);   // 화면에서 최소 두께 보장
+          float len = r + sp * .016;               // 노출 시간만큼 늘어남
+          mv.xy += dir * position.y * len + perp * position.x * r;
+          vUv = position.xy;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform vec3 uColor; uniform vec3 uLight;
+        varying vec2 vUv; varying float vLife;
+        void main(){
+          float r2 = dot(vUv, vUv);
+          if (r2 > 1. || vLife <= 0.) discard;
+          vec3 n = vec3(vUv.x, vUv.y*.35, sqrt(max(1. - vUv.x*vUv.x, 0.)));
+          n = normalize(n);
+          float diff = .6 + .4*max(dot(n, uLight), 0.);
+          float spec = pow(max(dot(reflect(-uLight, n), vec3(0., 0., 1.)), 0.), 30.);
+          vec3 col = uColor*diff + vec3(spec*.8);
+          float a = .45 * (1. - smoothstep(.55, 1., r2));
+          gl_FragColor = vec4(col, a);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`
+    });
+    const particles = new THREE.Mesh(pGeo, pMat);
+    particles.frustumCulled = false;
+    particles.renderOrder = 6;
+    toiletGroup.add(particles);
+
+    let pCursor = 0;
+    function spawn(x, y, z, vx, vy, vz, size) {
+      const i = pCursor; pCursor = (pCursor + 1) % PMAX;
+      pPos[i * 3] = x; pPos[i * 3 + 1] = y; pPos[i * 3 + 2] = z;
+      pVel[i * 3] = vx; pVel[i * 3 + 1] = vy; pVel[i * 3 + 2] = vz;
+      pSize[i] = size; pLife[i] = 1;
+    }
+    function clearParticles() { pLife.fill(0); }
+
+    let ripCursor = 0;
+    function addRipple(x, z, strength, t) {
+      U.uRip.value[ripCursor].set(x, z, t, strength);
+      ripCursor = (ripCursor + 1) % 16;
+    }
+    function clearRipples() { U.uRip.value.forEach((r) => r.set(0, 0, -99, 0)); }
+
+
+    // ─────────────────────────────────────────────
+    // 모델 불러오기
+    // ─────────────────────────────────────────────
+    let model = null, lid = null, LID_OPEN = -1.55;
+    let modelState = "loading";   // loading | ready | error
+    let modelError = "";
+
+    new GLTFLoader().load(
+      cfg.modelFile,
+      (gltf) => {
+        model = gltf.scene;
+
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        // 모델 단위가 m 가 아니면(너무 작거나 큼) 실제 변기 높이 0.67m 로 맞춤
+        if (size.y < 0.2 || size.y > 3) toiletGroup.scale.setScalar(0.67 / size.y);
+
+        model.traverse((o) => {
+          if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+        });
+
+        lid = model.getObjectByName("ToiletSeatCover");
+        if (lid) LID_OPEN = 2 * Math.atan2(lid.quaternion.x, lid.quaternion.w);  // 원본 = 열린 상태
+
+        // 외벽 물막: 변기 본체 표면을 2mm 바깥으로 띄운 복사본
+        const body = model.getObjectByName("Toilet");
+        if (body && body.isMesh) {
+          const g = body.geometry.clone();
+          const p = g.attributes.position, n = g.attributes.normal;
+          const ext = new Float32Array(p.count);
+          for (let i = 0; i < p.count; i++) {
+            const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+            const nx = n.getX(i), ny = n.getY(i), nz = n.getZ(i);
+            const qx = x - BOWL_CX, qz = z - BOWL_CZ, r = Math.hypot(qx, qz) + 1e-6;
+            const inward = -(nx * qx + nz * qz) / r;
+            let e = 1;
+            if (r < 0.172 && y > 0.1 && (inward > 0.15 || ny < -0.3)) e = 0;   // 변기 안쪽·테두리 밑
+            if (y > 0.372) e = 0;                                            // 물탱크 위
+            e *= sstep(0.15, 0.26, z);                                       // 물탱크 쪽 제외
+            ext[i] = e;
+            p.setXYZ(i, x + nx * 0.0022, y + ny * 0.0022, z + nz * 0.0022);
+          }
+          g.setAttribute("aExt", new THREE.BufferAttribute(ext, 1));
+          const skin = new THREE.Mesh(g, skinMat);
+          skin.renderOrder = 5;
+          skin.frustumCulled = false;
+          body.add(skin);
+        }
+
+        toiletGroup.add(model);
+        modelState = "ready";
+      },
+      undefined,
+      (err) => {
+        console.error("모델 불러오기 오류:", err);
+        modelState = "error";
+        modelError = cfg.modelFile;
+      }
+    );
+
+
+    // ─────────────────────────────────────────────
+    // 애니메이션 시나리오 (t: 0 ~ cycle+recover 초)
+    // ─────────────────────────────────────────────
+    function lidAngle(t) {
+      const O = LID_OPEN;
+      if (t < 2.0) return O;                                   // 열린 상태
+      if (t < 2.85) {                                          // 무게로 점점 빨라지며 닫힘
+        const p = (t - 2.0) / 0.85;
+        return O * (1 - Math.pow(p, 2.2));
+      }
+      if (t < 4.0) {                                           // 닫힌 뒤 작게 튕김 + 차오르는 물에 아주 살짝 들썩임
+        const d = t - 2.85;
+        let a = -0.03 * Math.exp(-d * 14) * Math.abs(Math.sin(d * 34));
+        const pr = sstep(3.1, 3.95, t);
+        a -= pr * (0.004 * (0.5 + 0.5 * Math.sin(t * 23.0) * Math.sin(t * 9.7 + 1.3))
+                 + 0.012 * Math.pow(Math.max(0, Math.sin(t * 4.3)), 4));
+        return Math.min(0, a);
+      }
+      if (t < 4.95) {                                          // 천천히 열림
+        const p = (t - 4.0) / 0.95;
+        return O * (p * p * p * (p * (6 * p - 15) + 10));
+      }
+      const d = t - 4.95;                                      // 물탱크에 살짝 닿고 멈춤
+      return O + 0.025 * Math.exp(-d * 6) * Math.abs(Math.sin(d * 11));
+    }
+
+    function computeState(t) {
+      const s = {};
+      s.lid = lidAngle(t);
+
+      // 수위: 서서히 차오름 → 시트 위로 얇게 넘침 → 잦아듦 → (반복 전) 빠짐
+      let L;
+      if (t < 2) L = REST_LEVEL;
+      else if (t < 4) L = REST_LEVEL + 0.06 * sstep(2.3, 4.0, t);
+      else if (t < 5) L = 0.26 + 0.03 * sstep(4.0, 5.0, t);
+      else if (t < 6.7) L = lerp(0.29, 0.383, easeInOut((t - 5) / 1.7));
+      else if (t < 8) L = lerp(0.383, 0.386, sstep(6.7, 7.4, t));
+      else if (t < cfg.cycle) L = lerp(0.386, 0.372, sstep(8, cfg.cycle, t));
+      else L = lerp(0.372, REST_LEVEL, easeInOut((t - cfg.cycle) / (cfg.recover - 0.3)));
+      s.level = L;
+
+      s.agit = 0.0006 + 0.0009 * env(t, 2.3, 3.2, 6.6, 8.5) + 0.0008 * env(t, cfg.cycle, cfg.cycle + 0.4, LOOP - 0.8, LOOP);
+      s.bubble = 0.08 * env(t, 0.6, 1.2, 1.6, 2.2) + 0.3 * env(t, 4.0, 4.6, 7.0, 8.5)
+               + 0.25 * env(t, cfg.cycle + 0.2, cfg.cycle + 0.6, LOOP - 0.9, LOOP - 0.2);
+      s.vortex = env(t, cfg.cycle + 0.3, cfg.cycle + 0.9, LOOP - 0.6, LOOP);
+      s.drip = 9 * env(t, 6.9, 7.3, 8.8, 9.8);
+
+      const T0 = 6.55;                                         // 시트 가장자리를 넘기 시작하는 시각
+      s.front = t > T0 ? (t - T0) * 0.38 : -1;
+      s.thr = t < 7.4 ? lerp(0.62, 0.42, sstep(T0, 7.3, t))
+            : t < cfg.cycle ? lerp(0.42, 0.58, sstep(8.0, cfg.cycle, t))
+            : lerp(0.58, 0.95, sstep(cfg.cycle, LOOP - 0.4, t));
+      s.skinAmt = t < T0 ? 0 : 1 - sstep(cfg.cycle + 0.4, LOOP - 0.3, t);
+      s.flowV = 0.08 + 0.25 * env(t, T0, 7.0, 8.0, cfg.cycle);
+
+      let R = t < 7.35 ? 0 : 0.18 + 0.24 * (1 - Math.exp(-(t - 7.35) / 1.2));
+      R *= 1 - 0.25 * sstep(cfg.cycle + 0.4, LOOP, t);
+      s.puddleR = R;
+      s.puddleAmt = 1 - sstep(cfg.cycle + 0.6, LOOP - 0.1, t);
+      s.inflow = env(t, 7.3, 7.7, 8.6, cfg.cycle);
+
+      // 소리 크기 (0~1): 잔잔하게 차오르고 넘치는 소리
+      s.sGurgle = 0.25 * env(t, 2.2, 3.4, 4.6, 5.6) + 0.25 * env(t, cfg.cycle + 0.1, cfg.cycle + 0.6, LOOP - 0.7, LOOP);
+      s.sFill = 0.35 * env(t, 3.9, 5.2, 6.8, 8.2);
+      s.sPour = 0.4 * env(t, 6.6, 7.2, 8.4, cfg.cycle);
+      s.bloopRate = 1.5 * env(t, 0.9, 1.4, 1.7, 2.1) + 6 * env(t, 2.3, 3.6, 4.6, 5.6)
+                  + 2.5 * env(t, 5.0, 5.6, 8.0, 9.5) + 8 * env(t, cfg.cycle + 0.2, cfg.cycle + 0.6, LOOP - 0.6, LOOP);
+
+      s.phase = t < 2 ? "대기" : t < 4 ? "수위 상승" : t < 5 ? "뚜껑 열림"
+              : t < 8 ? "역류" : t < cfg.cycle ? "잦아듦" : "물 빠짐";
+      return s;
+    }
+
+    function updateBowl(s, t) {
+      const L = s.level;
+      const toSeat = sstep(RIM_Y, RIM_Y + 0.007, L);
+      const spread = sstep(SEAT_TOP_Y - 0.003, SEAT_TOP_Y + 0.004, L);
+      const ag = s.agit;
+      bowlPos[0] = BOWL_CX; bowlPos[1] = L - 0.012 * s.vortex; bowlPos[2] = BOWL_CZ;
+
+      for (let a = 0; a < NA; a++) {
+        const sa = SIN[a], ca = COS[a];
+        let R = lerp(bowlRadius(Math.min(L, RIM_Y), a) * 0.985, SEAT_IN_R[a] * 0.99, toSeat);
+        R = lerp(R, SEAT_OUT_R[a] * 1.01, spread);
+        const backMax = ca < -0.05 ? (BOWL_CZ - 0.236) / -ca : 9;   // 경첩·열린 뚜껑 쪽은 넘지 않게
+        R = Math.min(R, backMax);
+        const base = 1 + a * (NR + 1);
+        for (let i = 0; i <= NR; i++) {
+          const rr = i < NR ? R * RING_F[i] : Math.min(R * (1 + 0.025 * spread) + 0.003 * spread, backMax);
+          const x = BOWL_CX + sa * rr, z = BOWL_CZ + ca * rr;
+          const f = i < NR ? RING_F[i] : 1;
+          // 작고 잔잔한 물결
+          let y = L + ag * (1 - 0.5 * f * f) * (
+            0.40 * Math.sin(x * 41 + t * 3.1) + 0.40 * Math.sin(z * 37 - t * 2.6) +
+            0.25 * Math.sin((x * 0.7 + z) * 63 + t * 4.4));
+          // 물 빠질 때 잔잔한 소용돌이
+          if (s.vortex > 0) {
+            const dx = x - BOWL_CX, dz = z - BOWL_CZ;
+            const r = Math.hypot(dx, dz), phi = Math.atan2(dx, dz);
+            y -= s.vortex * (0.012 * Math.exp(-r * r / 0.0012) - 0.0006 * Math.sin(phi * 3 + r * 60 - t * 6));
+          }
+          if (i === NR) y -= 0.008 * spread;      // 시트 가장자리에서 아래로 꺾여 넘치는 물
+          const k = (base + i) * 3;
+          bowlPos[k] = x; bowlPos[k + 1] = y; bowlPos[k + 2] = z;
+        }
+      }
+      bowlGeo.attributes.position.needsUpdate = true;
+      bowlGeo.computeVertexNormals();
+      bowlGeo.computeBoundingSphere();
+    }
+
+    let impactBudget = 0;
+    function updateParticles(s, t, dt) {
+      // 생성: 넘친 물이 시트 가장자리에서 아래로 똑똑 떨어짐 (튀지 않음)
+      let n = s.drip * dt;
+      while (n > 0) {
+        if (Math.random() < n) {
+          const a = Math.floor(Math.random() * NA);
+          if (COS[a] > -0.3) {
+            const R = Math.max(SEAT_OUT_R[a] * 1.04 + 0.004, 0.205);
+            spawn(SIN[a] * R, SEAT_TOP_Y - 0.004, BOWL_CZ + COS[a] * R, 0, -0.02, 0, 0.003 + Math.random() * 0.002);
+          }
+        }
+        n -= 1;
+      }
+      // 이동 + 바닥에 닿으면 작은 파문
+      impactBudget = Math.min(impactBudget + dt * 12, 4);
+      for (let i = 0; i < PMAX; i++) {
+        if (pLife[i] <= 0) continue;
+        const k = i * 3;
+        pVel[k + 1] -= 9.8 * dt;
+        const x = pPos[k] + pVel[k] * dt, y = pPos[k + 1] + pVel[k + 1] * dt, z = pPos[k + 2] + pVel[k + 2] * dt;
+        if (y <= 0.004) {
+          pLife[i] = 0;
+          if (s.puddleR > 0 && Math.hypot(x, z - 0.40) < s.puddleR * 1.1) addRipple(x, z, 0.0004, t);
+          if (impactBudget >= 1) { impactBudget -= 1; sfx.drip(); }
+          continue;
+        }
+        pPos[k] = x; pPos[k + 1] = y; pPos[k + 2] = z;
+      }
+      pGeo.attributes.iPos.needsUpdate = true;
+      pGeo.attributes.iVel.needsUpdate = true;
+      pGeo.attributes.iSize.needsUpdate = true;
+      pGeo.attributes.iLife.needsUpdate = true;
+    }
+
+
+    // ─────────────────────────────────────────────
+    // 사운드 (Web Audio 로 합성, 파일 없음)
+    // ─────────────────────────────────────────────
+    let soundEnabled = false;
+    const snd = { ctx: null, master: null, noise: null, layers: {} };
+
+    function initAudio() {
+      if (snd.ctx) { if (snd.ctx.state !== "running") snd.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+      const ctx = new AC();
+      snd.ctx = ctx;
+      const comp = ctx.createDynamicsCompressor();
+      comp.connect(ctx.destination);
+      snd.master = ctx.createGain();
+      snd.master.gain.value = soundEnabled ? 1 : 0;
+      snd.master.connect(comp);
+
+      const len = ctx.sampleRate * 2;
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      let b = 0;
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      snd.noise = buf;
+      // 갈색 잡음 (낮게 웅웅거리는 배관 소리용)
+      const bbuf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const bd = bbuf.getChannelData(0);
+      for (let i = 0; i < len; i++) { b = (b + 0.02 * (Math.random() * 2 - 1)) / 1.02; bd[i] = b * 3.5; }
+
+      function layer(buffer, filters, lfoHz) {
+        const src = ctx.createBufferSource();
+        src.buffer = buffer; src.loop = true;
+        let node = src;
+        filters.forEach((f) => {
+          const bq = ctx.createBiquadFilter();
+          bq.type = f[0]; bq.frequency.value = f[1]; bq.Q.value = f[2] || 0.7;
+          node.connect(bq); node = bq;
+        });
+        if (lfoHz) {   // 꾸르륵거리는 떨림
+          const mod = ctx.createGain(); mod.gain.value = 0.6;
+          const lfo = ctx.createOscillator(); lfo.frequency.value = lfoHz;
+          const lg = ctx.createGain(); lg.gain.value = 0.4;
+          lfo.connect(lg); lg.connect(mod.gain); lfo.start();
+          node.connect(mod); node = mod;
+        }
+        const g = ctx.createGain(); g.gain.value = 0;
+        node.connect(g); g.connect(snd.master);
+        src.start(0, Math.random() * 1.5);
+        return { g, last: 0 };
+      }
+      snd.layers.gurgle = layer(bbuf, [["lowpass", 320, 1.0], ["peaking", 170, 1.5]], 5.5);    // 배관 속 꾸르륵
+      snd.layers.fill = layer(snd.noise, [["bandpass", 520, 0.5], ["lowpass", 1400, 0.7]], 0.9); // 물이 차오르는 소리
+      snd.layers.pour = layer(snd.noise, [["bandpass", 3200, 0.9], ["lowpass", 6000, 0.7]], 11);  // 넘쳐 졸졸 흐르는 소리
+    }
+
+    function setLayer(name, v) {
+      const L = snd.layers[name];
+      if (!L || Math.abs(L.last - v) < 0.01) return;
+      L.last = v;
+      L.g.gain.setTargetAtTime(v, snd.ctx.currentTime, 0.06);
+    }
+
+    const sfx = {
+      ok() { return snd.ctx && soundEnabled && snd.ctx.state === "running"; },
+      burst(dur, type, freq, Q, vol) {
+        const ctx = snd.ctx, t0 = ctx.currentTime;
+        const src = ctx.createBufferSource(); src.buffer = snd.noise;
+        const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = Q;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(vol, t0);
+        g.gain.exponentialRampToValueAtTime(0.0005, t0 + dur);
+        src.connect(f); f.connect(g); g.connect(snd.master);
+        src.start(t0, Math.random() * 1.5, dur + 0.05);
+      },
+      tone(type, f0, f1, dur, vol) {
+        const ctx = snd.ctx, t0 = ctx.currentTime;
+        const o = ctx.createOscillator(); o.type = type;
+        o.frequency.setValueAtTime(f0, t0);
+        o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(vol, t0 + 0.006);
+        g.gain.exponentialRampToValueAtTime(0.0005, t0 + dur);
+        o.connect(g); g.connect(snd.master);
+        o.start(t0); o.stop(t0 + dur + 0.05);
+      },
+      clack(v) {       // 플라스틱 뚜껑이 시트에 닫히는 소리
+        if (!this.ok()) return;
+        this.burst(0.07, "bandpass", 1400, 1.4, 0.45 * v);
+        this.tone("sine", 160, 85, 0.16, 0.5 * v);
+        this.tone("triangle", 640, 520, 0.06, 0.1 * v);
+      },
+      knock(v) {       // 열린 뚜껑이 물탱크에 살짝 닿는 소리
+        if (!this.ok()) return;
+        this.burst(0.05, "bandpass", 1200, 1.3, 0.22 * v);
+        this.tone("sine", 150, 95, 0.12, 0.25 * v);
+      },
+      bloop() {        // 작은 기포가 올라와 터지는 소리
+        if (!this.ok()) return;
+        const f = 280 + Math.random() * 420;
+        this.tone("sine", f, f * (1.4 + Math.random() * 0.6), 0.04 + Math.random() * 0.04, 0.03 + Math.random() * 0.05);
+      },
+      drip() {         // 물방울이 바닥 물에 떨어지는 소리
+        if (!this.ok()) return;
+        const f = 900 + Math.random() * 700;
+        this.tone("sine", f, f * 1.8, 0.035, 0.04 + Math.random() * 0.03);
+        this.burst(0.02, "highpass", 3000 + Math.random() * 2000, 0.8, 0.025);
+      }
+    };
+
+    function updateSound(s, prevT, t, dt) {
+      if (!snd.ctx) return;
+      setLayer("gurgle", s.sGurgle * 0.6);
+      setLayer("fill", s.sFill * 0.45);
+      setLayer("pour", s.sPour * 0.3);
+      if (!sfx.ok()) return;
+      const crossed = (T) => prevT < T && t >= T;
+      if (crossed(2.85)) sfx.clack(0.8);
+      if (crossed(4.95)) sfx.knock(1);
+      if (Math.random() < s.bloopRate * dt) sfx.bloop();
+      if (Math.random() < s.sPour * 6 * dt) sfx.drip();
+    }
+
+    function updateSoundButton() {
+      soundButton.textContent = soundEnabled ? "소리 끄기" : "소리 켜기";
+    }
+
+    soundButton.addEventListener("click", () => {
+      initAudio();
+      soundEnabled = !soundEnabled;
+      if (snd.master) snd.master.gain.setTargetAtTime(soundEnabled ? 1 : 0, snd.ctx.currentTime, 0.03);
+      updateSoundButton();
+    });
+
+
+    // ─────────────────────────────────────────────
+    // 배치 · 상태 표시 · 메인 루프
+    // ─────────────────────────────────────────────
+    let started = false, starting = false, failed = false;
+    let placed = false, startTime = 0, cycleT = 0;
+    let cameraState = "wait";       // wait | on | off
+    let gpsState = "wait", gpsAcc = null;
+
+    function placeInFront() {
+      _euler.setFromQuaternion(camera.quaternion, "YXZ");
+      const yaw = _euler.y;
+      // 눈높이와 내려다보는 각도로 변기 안쪽까지의 수평 거리 → 모델 원점은 그보다 안쪽 중심만큼 뒤
+      const viewDist = (cfg.eyeHeight - RIM_Y * toiletGroup.scale.y) / Math.tan(THREE.MathUtils.degToRad(cfg.viewAngle));
+      const d = viewDist + BOWL_CZ * toiletGroup.scale.z;
+      stage.position.set(-Math.sin(yaw) * d, -cfg.eyeHeight, -Math.cos(yaw) * d);
+      stage.rotation.set(0, yaw, 0);
+      stage.visible = true;
+      placed = true;
+      restartAnimation();
+    }
+
+    function restartAnimation() {
+      cycleT = 0;
+      clearParticles();
+      clearRipples();
+    }
+
+    function renderStatus() {
+      if (failed) return;
+      if (modelState === "error") { status.textContent = "모델 파일 오류: " + modelError + " 경로 확인"; return; }
+      if (!started) return;
+      const parts = [];
+      if (modelState === "loading") parts.push("모델 불러오는 중...");
+      else if (!placed) parts.push("방향 센서 확인 중...");
+      else parts.push(sensorMode === "sensor" ? "방향 센서 AR" : "드래그로 둘러보기");
+      if (cameraState === "off") parts.push("카메라 없음");
+      if (gpsState === "on" && gpsAcc !== null) parts.push("GPS ±" + Math.round(gpsAcc) + "m");
+      else if (gpsState === "off") parts.push("GPS 미사용");
+      if (placed) parts.push(currentPhase);
+      status.textContent = parts.join(" · ");
+    }
+
+    let currentPhase = "";
+    let statusTimer = 0;
+    const clock = new THREE.Clock();
+    const _lightView = new THREE.Vector3();
+
+    function frame() {
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const now = performance.now() / 1000;
+
+      if (started && sensorMode === "wait") {
+        if (orient.has) sensorMode = "sensor";
+        else if (now - startTime > cfg.sensorWait) sensorMode = "drag";
+      }
+      updateCameraRotation(dt);
+
+      if (started && !placed && modelState === "ready" && sensorMode !== "wait") placeInFront();
+
+      if (placed) {
+        const prevT = cycleT;
+        cycleT += dt;
+        if (cycleT >= LOOP) { cycleT -= LOOP; clearRipples(); }
+        const t = cycleT;
+        const s = computeState(t);
+        currentPhase = s.phase;
+
+        if (lid) lid.quaternion.setFromAxisAngle(_xAxis, s.lid);
+        updateBowl(s, t);
+
+        U.uTime.value = t;
+        U.uAgit.value = s.agit;
+        U.uBubble.value = s.bubble;
+        U.uFront.value = s.front;
+        U.uThr.value = s.thr;
+        U.uSkinAmt.value = s.skinAmt;
+        U.uFlowV.value = s.flowV;
+        U.uPR.value = s.puddleR;
+        U.uPAmt.value = s.puddleAmt;
+        U.uInflow.value = s.inflow;
+
+        updateParticles(s, t, dt);
+        updateSound(s, prevT < t ? prevT : -1, t, dt);
+      }
+
+      // 물방울 셰이더용 빛 방향
+      _lightView.copy(sun.position).sub(sun.target.position).normalize().transformDirection(stage.matrixWorld)
+        .transformDirection(camera.matrixWorldInverse);
+      pMat.uniforms.uLight.value.copy(_lightView);
+      pMat.uniforms.uPx.value = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / renderer.domElement.height;
+
+      renderer.render(scene, camera);
+
+      statusTimer -= dt;
+      if (statusTimer <= 0) { statusTimer = 0.25; renderStatus(); }
+    }
+    const _xAxis = new THREE.Vector3(1, 0, 0);
+    renderer.setAnimationLoop(frame);
+
+
+    // ─────────────────────────────────────────────
+    // 카메라 + 방향 센서 시작
+    // ─────────────────────────────────────────────
+    const needsGesture = typeof DeviceOrientationEvent !== "undefined" &&
+                         typeof DeviceOrientationEvent.requestPermission === "function";
+
+    async function startAR() {
+      if (started || starting) return;
+      starting = true;
+      startButton.style.display = "none";
+      status.textContent = "카메라 권한 확인 중...";
+
+      // iPhone: 방향 센서 권한은 버튼을 누른 순간에 바로 요청해야 함
+      let orientPermission = Promise.resolve("granted");
+      if (needsGesture) {
+        orientPermission = DeviceOrientationEvent.requestPermission().catch(() => "denied");
+        initAudio();   // 소리도 같은 터치로 미리 준비 (소리는 꺼진 상태)
+      }
+
+      try {
+        if (!window.isSecureContext) throw new Error("HTTPS 주소로 접속해야 카메라를 쓸 수 있습니다");
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("이 브라우저는 카메라를 지원하지 않습니다");
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        });
+        video.srcObject = stream;
+        await new Promise((res) => {
+          if (video.readyState >= 1) res();
+          else video.addEventListener("loadedmetadata", res, { once: true });
+        });
+        await video.play().catch(() => {});
+        updateCameraFov();
+        cameraState = "on";
+      } catch (error) {
+        console.error("카메라 오류:", error);
+        cameraState = "off";
+        if (error && error.name === "NotAllowedError") {
+          starting = false;
+          failed = true;
+          status.textContent = "카메라 권한이 필요합니다";
+          startButton.style.display = "block";
+          return;
+        }
+      }
+
+      if ((await orientPermission) === "granted") {
+        window.addEventListener("deviceorientation", onDeviceOrientation);
+      }
+
+      // 위치 정보: 지원되면 상태에 오차 표시 (권한 거부·오차가 커도 변기 표시에는 영향 없음)
+      if ("geolocation" in navigator) {
+        navigator.geolocation.watchPosition(
+          (pos) => { gpsState = "on"; gpsAcc = pos.coords.accuracy; },
+          () => { if (gpsState !== "on") gpsState = "off"; },
+          { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+        );
+      } else {
+        gpsState = "off";
+      }
+
+      started = true;
+      starting = false;
+      startTime = performance.now() / 1000;
+      soundButton.style.display = "block";
+      updateSoundButton();
+      renderStatus();
+    }
+
+    if (needsGesture) {
+      status.textContent = "카메라 시작 버튼을 눌러 주세요";
+      startButton.style.display = "block";
+    } else {
+      startAR();
+    }
+
+    // 시작 / 실패했을 때 다시 시작
+    startButton.addEventListener("click", () => {
+      if (failed) location.reload();
+      else startAR();
+    });
+
+
+    // 초기화: 지금 보는 방향 앞에 다시 놓고 애니메이션을 처음부터
+    resetButton.addEventListener("click", () => {
+      if (placed) placeInFront();
+      else if (!started) location.reload();
+    });
+
+  </script>
+</body>
+</html>
