@@ -321,7 +321,7 @@
       uScreen: { value: new THREE.Vector2() },
       uTime: { value: 0 },
       uAgit: { value: 0 },
-      uBubble: { value: 0 },
+      uAir: { value: Array.from({length:6},()=>new THREE.Vector4()) },
       uTint: { value: WATER_TINT },
       uFront: { value: -1 },
       uThr: { value: 1 },
@@ -364,7 +364,7 @@
           .replace("#include <begin_vertex>", "#include <begin_vertex>\nvLocal = position;\nvExt = aExt;");
         shader.fragmentShader = shader.fragmentShader
           .replace("void main() {", `
-            uniform float uTime, uAgit, uBubble, uFront, uThr, uSkinAmt, uFlowV, uPR, uPAmt, uInflow;
+            uniform float uTime, uAgit, uFront, uThr, uSkinAmt, uFlowV, uPR, uPAmt, uInflow;
             uniform vec3 uTint;
             uniform sampler2D uLive;
             uniform vec2 uScreen, uCover;
@@ -441,21 +441,36 @@
         sin(dot(p,vec2(131.,-76.))+uTime*7.)*.46+
         sin(dot(p,vec2(57.,181.))-uTime*9.)*.31+
         vnoise(p*66.+vec2(uTime,-uTime*.6)));
-      // 각 셀의 기포가 부풀고 터지면서 짧은 동심파를 남김
-      vec2 cells=p*22.;
-      vec2 seed=hash22(floor(cells));
-      float age=fract(uTime*(.77+seed.x)+seed.y);
-      vec2 q=fract(cells)-.5-(seed-.5)*.43;
-      float d=length(q);
-      float activeB=step(hash12(floor(cells)+floor(uTime*(.77+seed.x)+seed.y)),uBubble*1.65)*(1.-edge);
-      float radius=(.043+.065*seed.y)*smoothstep(.03,.58,age);
-      float cap=activeB*(1.-smoothstep(.62,.68,age))*(1.-smoothstep(radius,radius+.028,d));
-      wH+=cap*.0013 + activeB*.00039*smoothstep(.6,.69,age)*(1.-age)*3.*
-           sin(66.*d-36.*age)*(1.-smoothstep(.03,.115,abs(d-(age-.61)*.74)));
-      wEmit=cap*(.06+1.25*(1.-smoothstep(.01,.057,length(q-vec2(-.032,.03)))));
+      // 수면 아래 깊이만큼 굴절된 시선을 따라 기포 윤곽을 투영
+      vec3 ray=refract(-normalize(vAirView),vec3(0.,1.,0.),.75);
+      for(int i=0;i<6;i++){
+        vec4 b=uAir[i];
+        if(b.z<=0.) continue;
+        float age=b.w;
+        float below=max(-age,0.)*.052;
+        vec2 delta=p-b.xy;
+        if(age<.045){
+          vec2 q=delta+ray.xz*below/max(.6,-ray.y);
+          float r=b.z*(1.-.22*below/.052);
+          float d=length(q);
+          float light=smoothstep(-.95,-.35,age)*(1.-smoothstep(0.,.045,age))*(1.-edge);
+          float rim=1.-smoothstep(.0,.00125,abs(d-r));
+          float glint=max(0.,dot(q/max(d,.0001),vec2(-.6,.8)));
+          wEmit+=light*rim*(.012+.105*glint*glint);
+          wH+=light*rim*.00011;
+        }
+        if(age>=0.){
+          float wave=length(delta)-b.z-age*.097;
+          wH+=.00033*sin(wave*460.)*(1.-smoothstep(.0,.012,abs(wave)))*
+            smoothstep(0.,.035,age)*(1.-smoothstep(.04,.38,age))*(1.-edge);
+        }
+      }
     `);
     bowlMat.onBeforeCompile = ((compile) => shader => {
       compile(shader);
+      shader.vertexShader='varying vec3 vAirView;\n'+shader.vertexShader.replace(
+        '#include <project_vertex>', '#include <project_vertex>\nvAirView = -mvPosition.xyz * mat3(modelViewMatrix);');
+      shader.fragmentShader='varying vec3 vAirView; uniform vec4 uAir[6];\n'+shader.fragmentShader;
       shader.fragmentShader=shader.fragmentShader.replace('#include <transmission_fragment>',
         THREE.ShaderChunk.transmission_fragment.replace('material.thickness = thickness;', 'material.thickness = thickness * (.13 + depth);'));
     })(bowlMat.onBeforeCompile);
@@ -852,6 +867,26 @@
       return s;
     }
 
+    let nextAir=0, airIndex=0;
+    const airDuration=new Float32Array(6);
+    function updateAir(s,dt){
+      const air=U.uAir.value;
+      for(let i=0;i<air.length;i++){
+        const b=air[i];
+        if(!b.z)continue;
+        b.w+=dt/(b.w<0?airDuration[i]:1);
+        if(b.w>.38)b.z=0;
+      }
+      nextAir-=dt;
+      if(s.bubble<.035 || nextAir>0)return;
+      const a=Math.floor(Math.random()*NA);
+      const r=Math.sqrt(Math.random())*.61*bowlRadius(s.level,a);
+      const i=airIndex++%air.length;
+      air[i].set(BOWL_CX+SIN[a]*r,BOWL_CZ+COS[a]*r,.0023+.0032*Math.random(),-1);
+      airDuration[i]=.41+.33*Math.random();
+      nextAir=(.21+.29*Math.random())*Math.sqrt(.3/s.bubble);
+    }
+
     function updateBowl(s, t) {
       const L = s.level;
       const toSeat = sstep(RIM_Y, RIM_Y + 0.007, L);
@@ -1092,7 +1127,35 @@
     let started = false, starting = false, failed = false;
     let placed = false, startTime = 0, cycleT = 0;
     let cameraState = "wait";       // wait | on | off
-    let gpsState = "wait", gpsAcc = null;
+    // 시연 수치는 0.1m 단위로 관리하며 AR 배치와 독립적입니다.
+    const demo={error:43,distance:70,nextGPS:0,lastMove:0,tracking:false,
+      anchor:new THREE.Quaternion(), filtered:new THREE.Quaternion()};
+    function stepDemo(value,min,max,limit){
+      const step=1+Math.floor(Math.random()*limit);
+      const candidate=value+(Math.random()<.5?-step:step);
+      return candidate<min||candidate>max ? 2*value-candidate : candidate;
+    }
+    function updateDemo(now){
+      if(now>=demo.nextGPS){
+        if(demo.nextGPS) demo.error=stepDemo(demo.error,33,81,5);
+        demo.nextGPS=now+3+Math.random()*2.7;
+      }
+      if(sensorMode!=="sensor" || !orient.has)return;
+      if(!demo.tracking){
+        demo.anchor.copy(targetQuat);
+        demo.filtered.copy(targetQuat);
+        demo.lastMove=now;
+        demo.tracking=true;
+        return;
+      }
+      demo.filtered.slerp(targetQuat,.55);
+      if(demo.anchor.angleTo(demo.filtered)<THREE.MathUtils.degToRad(8))return;
+      demo.anchor.copy(targetQuat);
+      demo.filtered.copy(targetQuat);
+      if(now-demo.lastMove<2)return;
+      demo.distance=stepDemo(demo.distance,50,70,2);
+      demo.lastMove=now;
+    }
 
     function placeInFront() {
       _euler.setFromQuaternion(camera.quaternion, "YXZ");
@@ -1110,6 +1173,8 @@
     function restartAnimation() {
       cycleT = 0;
       U.uWaterTime.value=0;
+      nextAir=0;
+      U.uAir.value.forEach(b=>b.z=0);
       for(const lane of tracks){lane.volume=0;lane.nextHit=0;}
       clearParticles();
       clearRipples();
@@ -1119,8 +1184,9 @@
       if (failed) return;
       if (modelState === "error") { status.textContent = "모델 파일 오류: " + modelError + " 경로 확인"; return; }
       if (!started) return;
-      // 위치 설정 전에는 예시 수치를 고정 표시합니다.
-      status.textContent = "GPS 오차 4.3m · 오브젝트 7.0m · 표시 1/1";
+      updateDemo(performance.now()/1000);
+      const label=`시연용 · GPS 오차 ${(demo.error/10).toFixed(1)}m · 오브젝트 ${(demo.distance/10).toFixed(1)}m · 표시 ${modelState==="ready"?1:0}/1`;
+      if(status.textContent!==label)status.textContent=label;
     }
 
     let currentPhase = "";
@@ -1153,7 +1219,7 @@
 
         U.uTime.value = t;
         U.uAgit.value = s.agit;
-        U.uBubble.value = s.bubble;
+        updateAir(s,dt);
         U.uFront.value = s.front;
         U.uThr.value = s.thr;
         U.uSkinAmt.value = s.skinAmt;
@@ -1230,17 +1296,6 @@
 
       if ((await orientPermission) === "granted") {
         window.addEventListener("deviceorientation", onDeviceOrientation);
-      }
-
-      // 위치 정보: 지원되면 상태에 오차 표시 (권한 거부·오차가 커도 변기 표시에는 영향 없음)
-      if ("geolocation" in navigator) {
-        navigator.geolocation.watchPosition(
-          (pos) => { gpsState = "on"; gpsAcc = pos.coords.accuracy; },
-          () => { if (gpsState !== "on") gpsState = "off"; },
-          { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
-        );
-      } else {
-        gpsState = "off";
       }
 
       started = true;
